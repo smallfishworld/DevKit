@@ -66,7 +66,11 @@ export async function scanFolder(req: FolderScanReq): Promise<FolderScanRes> {
       }
       // 文件
       if (l && r) {
-        const status: FolderStatus = (await equalsFile(l, r)) ? 'identical' : 'differ'
+        const same =
+          req.filter.compareMode === 'quick'
+            ? equalsQuick(l, r, req.filter)
+            : await equalsFile(l, r)
+        const status: FolderStatus = same ? 'identical' : 'differ'
         res.entries.push(mk(res, rel, false, status, l, r))
       } else if (l) {
         res.entries.push(mk(res, rel, false, 'only-left', l))
@@ -140,6 +144,19 @@ function isIgnored(filename: string, ignore: Set<string>): boolean {
   const dot = filename.lastIndexOf('.')
   if (dot < 0) return false
   return ignore.has(filename.slice(dot + 1).toLowerCase())
+}
+
+/** 快检（Quick Tests）：比对大小 + 修改时间（支持秒级容差与整小时时区/DST 忽略） */
+function equalsQuick(l: Ent, r: Ent, filter: FolderFilter): boolean {
+  if (l.size !== r.size) return false
+  const tolMs = Math.max(0, filter.timeToleranceSec ?? 2) * 1000
+  let diffMs = Math.abs(l.mtimeMs - r.mtimeMs)
+  if (filter.ignoreTimezone) {
+    const hourMs = 3600 * 1000
+    const rem = diffMs % hourMs
+    diffMs = Math.min(rem, hourMs - rem)
+  }
+  return diffMs <= tolMs
 }
 
 /** 文件内容是否相等：先 size（不等直接 differ），等长流式分块比较 */

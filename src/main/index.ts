@@ -9,6 +9,8 @@ import { sshService } from './services/ssh'
 import { quickCmdsService } from './services/quickcmds'
 import { netService } from './services/net'
 import { diffService } from './services/diff'
+import { logViewerService } from './services/logviewer'
+import { sftpService } from './services/sftp'
 import { codecService } from './services/codec'
 import { bridgeService } from './services/bridge'
 import { settingsService } from './services/settings'
@@ -131,6 +133,8 @@ app.whenReady().then(async () => {
   registerService('quickcmds', quickCmdsService)
   registerService('codec', codecService)
   registerService('diff', diffService)
+  registerService('logviewer', logViewerService)
+  registerService('sftp', sftpService)
   registerService('bridge', bridgeService)
   registerService('settings', settingsService)
   const updater = new AppUpdateService()

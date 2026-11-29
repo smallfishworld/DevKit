@@ -7,15 +7,15 @@ import { promises as fs } from 'node:fs'
 import type { ToolService } from '../../ipc'
 import type {
   FileReadReq,
+  FileWriteHexReq,
   FileWriteReq,
   FolderScanReq,
   FolderSyncReq,
   HexDiffReq,
-  HexDiffRes,
   TextDiffPayload,
   TextDiffRes
 } from '../../../shared/diff'
-import { readFileRes, writeFileRes } from './io'
+import { readFileRes, writeFileRes, writeHexRes } from './io'
 import { textDiff } from './textdiff'
 import { hexDiff } from './hexdiff'
 import { scanFolder, syncFolderItem } from './folder'
@@ -42,6 +42,8 @@ class DiffService implements ToolService {
         return readFileRes(payload as FileReadReq)
       case 'write':
         return writeFileRes(payload as FileWriteReq)
+      case 'write:hex':
+        return writeHexRes(payload as FileWriteHexReq)
       case 'stat':
         // 拖放后判文件/目录（渲染端 File 对象无路径外元数据，stat 走主进程）
         return this.statPath((payload as { path: string }).path)

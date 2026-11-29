@@ -24,7 +24,7 @@ export const extraToolMessages = {
       injectionTitle: '事件注入', injectionHint: '注入目标是当前拥有焦点的窗口。建议先打开一个记事本，再把本窗口摆在旁边点击按钮。', moveCursor: '移动光标', leftClick: '左键点击', rightClick: '右键点击', tapKey: '轻敲按键', injectText: '注入文本', typeText: '打字', up: '方向上', down: '方向下',
       pressed: '↓按下', released: '↑抬起', leftButton: '左键', rightButton: '右键', middleButton: '中键', move: '移动 ({x}, {y})', mouseAction: "{action} {button} {'@'}({x}, {y})", wheel: '滚轮 {direction} ({x}, {y})', wheelUp: '↑上', wheelDown: '↓下', rejected: '失败（SendInput 被拒绝）'
     },
-    diffShell: { text: '文本对比', hex: '十六进制', folder: '文件夹', inaccessible: '路径不存在或无法访问' }
+    diffShell: { text: '文本对比', hex: '十六进制', folder: '文件夹', merge: '三向合并', inaccessible: '路径不存在或无法访问' }
   },
   en: {
     extraCommon: { copied: 'Copied', clear: 'Clear', success: 'Succeeded', failed: 'Failed', error: 'Error: {error}' },
@@ -51,6 +51,6 @@ export const extraToolMessages = {
       injectionTitle: 'Event injection', injectionHint: 'Input is sent to the window that currently has focus. Open a text editor and place it beside this window before using the buttons.', moveCursor: 'Move cursor', leftClick: 'Left click', rightClick: 'Right click', tapKey: 'Tap key', injectText: 'Inject text', typeText: 'Type', up: 'Arrow Up', down: 'Arrow Down',
       pressed: '↓Down', released: '↑Up', leftButton: 'Left button', rightButton: 'Right button', middleButton: 'Middle button', move: 'Move ({x}, {y})', mouseAction: "{action} {button} {'@'}({x}, {y})", wheel: 'Wheel {direction} ({x}, {y})', wheelUp: '↑Up', wheelDown: '↓Down', rejected: 'Failed (SendInput rejected the request)'
     },
-    diffShell: { text: 'Text compare', hex: 'Hex', folder: 'Folders', inaccessible: 'The path does not exist or cannot be accessed' }
+    diffShell: { text: 'Text compare', hex: 'Hex', folder: 'Folders', merge: '3-Way Merge', inaccessible: 'The path does not exist or cannot be accessed' }
   }
 } as const

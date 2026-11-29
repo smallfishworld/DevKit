@@ -27,9 +27,9 @@ interface GroupDef {
 // 按「拿工具做什么」分组，每组配轻语义色，提升宽屏扫视辨识度
 const GROUP_DEFS: GroupDef[] = [
   { label: 'home.groups.devices', tone: 'primary', ids: ['serial', 'bridge', 'tftp'] },
-  { label: 'home.groups.terminal', tone: 'info', ids: ['ssh', 'local-terminal', 'net'] },
+  { label: 'home.groups.terminal', tone: 'info', ids: ['ssh', 'sftp', 'local-terminal', 'net'] },
   { label: 'home.groups.data', tone: 'warning', ids: ['timestamp', 'endian', 'encoding', 'calc'] },
-  { label: 'home.groups.automation', tone: 'success', ids: ['diff', 'color', 'macro', 'input'] }
+  { label: 'home.groups.automation', tone: 'success', ids: ['diff', 'logviewer', 'color', 'macro', 'input'] }
 ]
 
 const openTabIds = computed(() => new Set(tabs.tabs.map((t) => t.id)))

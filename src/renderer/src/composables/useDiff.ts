@@ -7,6 +7,7 @@ import type {
   DiffEncoding,
   FileReadReq,
   FileReadRes,
+  FileWriteHexReq,
   FileWriteReq,
   FileWriteRes,
   FolderScanReq,
@@ -32,6 +33,7 @@ export function useDiff() {
     call('pick:dir', { title })
   const readFile = (req: FileReadReq): Promise<FileReadRes> => call('read', req)
   const writeFile = (req: FileWriteReq): Promise<FileWriteRes> => call('write', req)
+  const writeHex = (req: FileWriteHexReq): Promise<FileWriteRes> => call('write:hex', req)
   /** 拖放后判文件/目录 */
   const statPath = (path: string): Promise<{ ok: boolean; isDir?: boolean; error?: string }> =>
     call('stat', { path })
@@ -40,7 +42,7 @@ export function useDiff() {
   const scanFolder = (p: FolderScanReq): Promise<FolderScanRes> => call('folder:scan', p)
   const syncFolder = (p: FolderSyncReq): Promise<FolderSyncRes> => call('folder:sync', p)
 
-  return { pickFile, pickDir, readFile, writeFile, statPath, diffText, diffHex, scanFolder, syncFolder }
+  return { pickFile, pickDir, readFile, writeFile, writeHex, statPath, diffText, diffHex, scanFolder, syncFolder }
 }
 
 export const ENCODINGS: { value: DiffEncoding; label: string }[] = [

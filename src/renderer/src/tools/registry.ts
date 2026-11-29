@@ -171,6 +171,26 @@ const ALL_TOOLS: ToolDef[] = [
     singleton: false,
     phase: 'M6',
     ready: true
+  },
+  {
+    id: 'sftp',
+    name: 'SFTP 文件管理',
+    icon: 'FolderOpened',
+    description: '双栏本地 ⇄ 远端 SFTP 传输与权限管理',
+    component: lazy(() => import('@renderer/panels/SftpPanel.vue')),
+    singleton: false,
+    phase: 'M7',
+    ready: true
+  },
+  {
+    id: 'logviewer',
+    name: '超大日志分析',
+    icon: 'Document',
+    description: '流式索引超大日志，布尔/正则分屏过滤与耗时统计',
+    component: lazy(() => import('@renderer/panels/LogViewerPanel.vue')),
+    singleton: false,
+    phase: 'M7',
+    ready: true
   }
 ]
 

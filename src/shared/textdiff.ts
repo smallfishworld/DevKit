@@ -1,21 +1,36 @@
 /**
- * 文本 diff 引擎（主进程 diff:text 与渲染端复制同步共用——复制到对侧需即时重算，走本地不走 IPC）
- * jsdiff 逐行 diff + 变更块配对 + 行内（词级）差异 + 次要差异（仅空白/大小写）识别。
- * 输出双栏对齐行（AlignRow）：
- * - 连续 removed+added 区段合为一个变更块（block 编号，导航/概览用）
- * - 块内 del/add 行按 min 长度配对成 changed 行，行内各自给出片段级高亮
- * - 配对行内容仅空白/大小写不同（且未开对应忽略开关）→ 标为 minor（BC 的 unimportant）
- * - 多出的行归 only-left / only-right
+ * 文本 diff 引擎（主进程 diff:text、渲染端 Web Worker 与单测共用）：
+ * - 支持 Patience Diff（默认）/ Myers O(ND) / Unaligned 与手动行对齐锚点（Align With）
+ * - 支持细粒度空白、大小写、空行与自定义正则忽略规则
+ * - 输出双栏对齐行（AlignRow），并提供词级（inlineSegs）与字符级（inlineCharSegs，用于 Line Details 底栏）行内高亮
  */
 import * as jsdiff from 'diff'
-import type { DiffOpts, InlineSeg, TextDiffRes, AlignRow } from './diff'
+import type { AlignRow, DiffOpts, InlineSeg, TextDiffRes } from './diff'
+import { alignLines } from './patience'
 
 /** 配对行内 diff 累计行数上限：超出后降级为整行高亮（防大改动大文件的病态开销） */
 const INLINE_LIMIT = 4000
 
+/** 编译用户自定义忽略正则；非法正则返回 null 不抛错 */
+function compileIgnoreRegex(pattern?: string): RegExp | null {
+  if (!pattern || !pattern.trim()) return null
+  try {
+    return new RegExp(pattern, 'g')
+  } catch {
+    return null
+  }
+}
+
 /** 取原行用于展示，取归一化行用于比较 */
-export function normalizeLine(line: string, opts: DiffOpts): string {
-  let s = line.replace(/\s+$/, '')
+export function normalizeLine(line: string, opts: DiffOpts, compiledRe?: RegExp | null): string {
+  let s = line
+  const re = compiledRe !== undefined ? compiledRe : compileIgnoreRegex(opts.ignoreRegex)
+  if (re) {
+    re.lastIndex = 0
+    s = s.replace(re, '')
+  }
+  if (opts.ignoreTrailingSpace !== false) s = s.replace(/\s+$/, '')
+  if (opts.ignoreLeadingSpace) s = s.replace(/^\s+/, '')
   if (opts.ignoreSpace) s = s.replace(/\s+/g, '')
   if (opts.ignoreCase) s = s.toLowerCase()
   return s
@@ -24,20 +39,20 @@ export function normalizeLine(line: string, opts: DiffOpts): string {
 const MINOR_OPTS: DiffOpts = { ignoreSpace: true, ignoreCase: true }
 
 /** 忽略空白和大小写后是否相同（次要差异判定） */
-function isMinorDiff(l: string, r: string): boolean {
-  return normalizeLine(l, MINOR_OPTS) === normalizeLine(r, MINOR_OPTS)
+function isMinorDiff(l: string, r: string, compiledRe: RegExp | null): boolean {
+  return normalizeLine(l, MINOR_OPTS, compiledRe) === normalizeLine(r, MINOR_OPTS, compiledRe)
 }
 
 export function textDiff(a: string, b: string, opts: DiffOpts): TextDiffRes {
   const aLines = splitLines(a)
   const bLines = splitLines(b)
-  const parts = jsdiff.diffArrays(aLines, bLines, {
-    comparator: (l: string, r: string) => normalizeLine(l, opts) === normalizeLine(r, opts)
-  })
+  const compiledRe = compileIgnoreRegex(opts.ignoreRegex)
+  const aNorm = aLines.map((l) => normalizeLine(l, opts, compiledRe))
+  const bNorm = bLines.map((l) => normalizeLine(l, opts, compiledRe))
+
+  const chunks = alignLines(aNorm, bNorm, opts.algo ?? 'patience', opts.anchors)
 
   const rows: AlignRow[] = []
-  let la = 1 // 左侧真实行号
-  let lb = 1 // 右侧真实行号
   let add = 0
   let del = 0
   let same = 0
@@ -45,74 +60,76 @@ export function textDiff(a: string, b: string, opts: DiffOpts): TextDiffRes {
   let block = -1
   let inlineUsed = 0
 
-  let i = 0
-  while (i < parts.length) {
-    const p = parts[i]
-    if (p.added || p.removed) {
-      // 收集连续的 removed/added 区段
-      const delLines: string[] = []
-      const addLines: string[] = []
-      while (i < parts.length && (parts[i].added || parts[i].removed)) {
-        const cur = parts[i]
-        if (cur.removed) delLines.push(...cur.value)
-        else addLines.push(...cur.value)
-        i += 1
-      }
-      block += 1
-      const n = Math.min(delLines.length, addLines.length)
-      for (let k = 0; k < n; k += 1) {
-        // 次要差异：仅空白/大小写不同且未开对应忽略开关 → 标 minor（蓝色，可整体忽略）
-        const isMinor = !opts.ignoreSpace && !opts.ignoreCase && isMinorDiff(delLines[k], addLines[k])
-        let leftSegs: InlineSeg[]
-        let rightSegs: InlineSeg[]
-        if (inlineUsed < INLINE_LIMIT) {
-          inlineUsed += 1
-          leftSegs = inlineSegs(delLines[k], addLines[k], opts)
-          rightSegs = inlineSegs(addLines[k], delLines[k], opts)
-        } else {
-          leftSegs = [{ text: delLines[k], changed: true }]
-          rightSegs = [{ text: addLines[k], changed: true }]
-        }
-        if (isMinor) minor += 1
-        rows.push({
-          op: isMinor ? 'minor' : 'changed',
-          block,
-          left: { no: la + k, segs: leftSegs },
-          right: { no: lb + k, segs: rightSegs }
-        })
-      }
-      for (let k = n; k < delLines.length; k += 1) {
-        rows.push({
-          op: 'only-left',
-          block,
-          left: { no: la + k, segs: [{ text: delLines[k], changed: true }] }
-        })
-      }
-      for (let k = n; k < addLines.length; k += 1) {
-        rows.push({
-          op: 'only-right',
-          block,
-          right: { no: lb + k, segs: [{ text: addLines[k], changed: true }] }
-        })
-      }
-      del += delLines.length
-      add += addLines.length
-      la += delLines.length
-      lb += addLines.length
-    } else {
-      for (const line of p.value) {
+  for (const ch of chunks) {
+    if (ch.kind === 'equal') {
+      const len = ch.aEnd - ch.aStart
+      for (let k = 0; k < len; k += 1) {
+        const ai = ch.aStart + k
+        const bi = ch.bStart + k
         rows.push({
           op: 'same',
           block: null,
-          left: { no: la, segs: [{ text: line, changed: false }] },
-          right: { no: lb, segs: [{ text: line, changed: false }] }
+          left: { no: ai + 1, segs: [{ text: aLines[ai], changed: false }] },
+          right: { no: bi + 1, segs: [{ text: bLines[bi], changed: false }] }
         })
-        la += 1
-        lb += 1
         same += 1
       }
-      i += 1
+      continue
     }
+
+    // diff 或强制锚点（anchor）
+    block += 1
+    const delLen = ch.aEnd - ch.aStart
+    const addLen = ch.bEnd - ch.bStart
+    const paired = Math.min(delLen, addLen)
+
+    for (let k = 0; k < paired; k += 1) {
+      const lText = aLines[ch.aStart + k]
+      const rText = bLines[ch.bStart + k]
+      const isMinor = !opts.ignoreSpace && !opts.ignoreCase && isMinorDiff(lText, rText, compiledRe)
+      let leftSegs: InlineSeg[]
+      let rightSegs: InlineSeg[]
+      if (inlineUsed < INLINE_LIMIT) {
+        inlineUsed += 1
+        leftSegs = inlineSegs(lText, rText, opts)
+        rightSegs = inlineSegs(rText, lText, opts)
+      } else {
+        leftSegs = [{ text: lText, changed: true }]
+        rightSegs = [{ text: rText, changed: true }]
+      }
+      if (isMinor) minor += 1
+      rows.push({
+        op: isMinor ? 'minor' : 'changed',
+        block,
+        left: { no: ch.aStart + k + 1, segs: leftSegs },
+        right: { no: ch.bStart + k + 1, segs: rightSegs }
+      })
+    }
+
+    for (let k = paired; k < delLen; k += 1) {
+      const lText = aLines[ch.aStart + k]
+      const blankMinor = !!opts.ignoreBlankLines && lText.trim() === ''
+      if (blankMinor) minor += 1
+      rows.push({
+        op: blankMinor ? 'minor' : 'only-left',
+        block,
+        left: { no: ch.aStart + k + 1, segs: [{ text: lText, changed: !blankMinor }] }
+      })
+    }
+
+    for (let k = paired; k < addLen; k += 1) {
+      const rText = bLines[ch.bStart + k]
+      const blankMinor = !!opts.ignoreBlankLines && rText.trim() === ''
+      if (blankMinor) minor += 1
+      rows.push({
+        op: blankMinor ? 'minor' : 'only-right',
+        block,
+        right: { no: ch.bStart + k + 1, segs: [{ text: rText, changed: !blankMinor }] }
+      })
+    }
+
+    del += delLen
+    add += addLen
   }
 
   return {
@@ -141,12 +158,58 @@ export function inlineSegs(left: string, right: string, opts: DiffOpts): InlineS
   const segs: InlineSeg[] = []
   let offset = 0
   for (const w of words) {
-    if (w.added) continue // added 片段属于对侧，不占本侧偏移
+    if (w.added) continue
     const text = left.slice(offset, offset + w.value.length)
     segs.push({ text, changed: !!w.removed })
     offset += w.value.length
   }
   return segs
+}
+
+/**
+ * 行内字符级对齐（对标 Beyond Compare 底部 Line Details 窗格）：
+ * 返回左/右两侧等长对齐的字符段（缺位以空白占位对齐），便于逐字符定位细微差异。
+ */
+export interface LineDetailResult {
+  left: InlineSeg[]
+  right: InlineSeg[]
+}
+
+export function inlineCharDetails(left: string, right: string, ignoreCase = false): LineDetailResult {
+  if (left.length + right.length > 8000) {
+    // 超长单行退化为整体展示，避免浏览器卡顿
+    return {
+      left: [{ text: left, changed: left !== right }],
+      right: [{ text: right, changed: left !== right }]
+    }
+  }
+  const L = ignoreCase ? left.toLowerCase() : left
+  const R = ignoreCase ? right.toLowerCase() : right
+  const safeSlice = L.length === left.length && R.length === right.length
+  const parts = jsdiff.diffChars(L, R)
+  const outL: InlineSeg[] = []
+  const outR: InlineSeg[] = []
+  let offL = 0
+  let offR = 0
+  for (const p of parts) {
+    if (p.removed) {
+      const txt = safeSlice ? left.slice(offL, offL + p.value.length) : p.value
+      outL.push({ text: txt, changed: true })
+      offL += p.value.length
+    } else if (p.added) {
+      const txt = safeSlice ? right.slice(offR, offR + p.value.length) : p.value
+      outR.push({ text: txt, changed: true })
+      offR += p.value.length
+    } else {
+      const txtL = safeSlice ? left.slice(offL, offL + p.value.length) : p.value
+      const txtR = safeSlice ? right.slice(offR, offR + p.value.length) : p.value
+      outL.push({ text: txtL, changed: false })
+      outR.push({ text: txtR, changed: false })
+      offL += p.value.length
+      offR += p.value.length
+    }
+  }
+  return { left: outL, right: outR }
 }
 
 /** 拆分行为整行数组（保留空行：空串也算一行） */

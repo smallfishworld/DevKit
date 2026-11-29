@@ -10,6 +10,8 @@ export interface SshParams {
   password: string
   /** 私钥文件路径（authType = key 时使用） */
   privateKeyPath: string
+  /** 私钥口令（加密私钥可选，不持久化明文） */
+  passphrase?: string
 }
 
 export const DEFAULT_SSH_PARAMS: SshParams = {

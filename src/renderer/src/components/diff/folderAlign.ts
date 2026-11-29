@@ -2,7 +2,8 @@
  * 文件夹对齐（Beyond Compare 双栏树）：扁平 FolderEntry[] → 树 → 可见行序列
  * 纯逻辑，无 IPC / DOM 依赖，可独立测试
  */
-import type { FolderEntry, FolderStatus } from '../../../../shared/diff'
+import type { FolderEntry, FolderFavFilter, FolderStatus } from '../../../../shared/diff'
+import { matchesFavFilter } from '../../../../shared/folderSync'
 
 export interface FolderNode {
   /** rel 路径（目录含末尾斜杠风格见 buildTree；文件为原 rel） */
@@ -84,29 +85,40 @@ export function buildTree(entries: FolderEntry[]): FolderNode[] {
 
 /**
  * 展平为可见行序列。
- * onlyDiff=true 时：只保留「自身或子树含差异（differ/only-left/only-right）」的路径，
- * 且差异子树强制展开（保留祖先用于定位）。
+ * - 支持 Beyond Compare Favorites 快捷过滤（all/diffs/same/no-orphans/left-newer/right-newer）
+ * - 支持 flattenFolders=true 扁平化视图（隐藏目录行，仅展示匹配文件并显示完整相对路径）
  */
 export function flattenTree(
   roots: FolderNode[],
   collapsed: Set<string>,
-  onlyDiff: boolean
+  filterOrOnlyDiff: boolean | FolderFavFilter,
+  flattenFolders = false
 ): FolderNode[] {
+  const fav: FolderFavFilter =
+    typeof filterOrOnlyDiff === 'boolean' ? (filterOrOnlyDiff ? 'diffs' : 'all') : filterOrOnlyDiff
+  const filtering = fav !== 'all'
   const out: FolderNode[] = []
 
-  function subtreeHasDiff(n: FolderNode): boolean {
-    if (!n.isDir) return n.status === 'differ' || n.status === 'only-left' || n.status === 'only-right'
-    return (n.children ?? []).some(subtreeHasDiff)
+  function nodeMatches(n: FolderNode): boolean {
+    if (!n.isDir) return n.entry ? matchesFavFilter(n.entry, fav) : true
+    return (n.children ?? []).some(nodeMatches)
   }
 
   function walk(list: FolderNode[], forceExpand: boolean): void {
     for (const n of list) {
-      if (onlyDiff && !subtreeHasDiff(n)) continue
+      if (filtering && !nodeMatches(n)) continue
+      if (flattenFolders) {
+        if (!n.isDir) {
+          out.push({ ...n, depth: 0, name: n.key })
+        } else {
+          walk(n.children ?? [], true)
+        }
+        continue
+      }
       out.push(n)
       if (n.isDir) {
-        // onlyDiff 下含差异的子树强制展开；普通下尊重折叠
         const expand = forceExpand || !collapsed.has(n.key)
-        if (expand) walk(n.children ?? [], onlyDiff)
+        if (expand) walk(n.children ?? [], filtering)
       }
     }
   }

@@ -36,10 +36,31 @@ export interface FileReadRes {
   error?: string
 }
 
+/** 文本对齐算法：patience（代码推荐）/ myers（标准 LCS）/ unaligned（逐行硬对齐） */
+export type TextAlignAlgo = 'patience' | 'myers' | 'unaligned'
+
+/** 手动对齐锚点（1-based 真实行号，对标 Beyond Compare 的 Align With） */
+export interface ManualAnchor {
+  leftLine: number
+  rightLine: number
+}
+
 /** 文本 diff 引擎选项 */
 export interface DiffOpts {
   ignoreSpace: boolean
   ignoreCase: boolean
+  /** 对齐算法，默认 patience */
+  algo?: TextAlignAlgo
+  /** 细粒度空白忽略（ignoreSpace=false 时生效） */
+  ignoreLeadingSpace?: boolean
+  /** 默认 true（兼容旧行为）；显式 false 时把行尾空白差异视为差异 */
+  ignoreTrailingSpace?: boolean
+  /** 忽略纯空行（仅空白的单侧空行标为 minor） */
+  ignoreBlankLines?: boolean
+  /** 自定义忽略正则（匹配到的子串视为次要/忽略） */
+  ignoreRegex?: string
+  /** 手动对齐锚点列表 */
+  anchors?: ManualAnchor[]
 }
 
 /** 行内片段：changed=true 的片段在行内高亮 */
@@ -87,10 +108,16 @@ export interface TextDiffRes {
   identical: boolean
 }
 
+/** 十六进制对齐模式：none=固定16字节硬偏移；fast=字节级动态对齐（防增删字节全偏移错位） */
+export type HexAlignMode = 'none' | 'fast'
+
 /** 十六进制对比：16 字节对齐行，缺侧字节以 '--' 表示 */
 export type HexRowType = 'same' | 'lt' | 'rt' | 'left' | 'right'
 export interface HexRow {
   offset: number
+  /** 对齐模式下左右各自起始字节偏移 */
+  leftOffset?: number
+  rightOffset?: number
   /** 左侧 16 字节 hex（不够补 '--'） */
   left: string
   /** 右侧 16 字节 hex（不够补 '--'） */
@@ -103,6 +130,7 @@ export interface HexRow {
 export interface HexDiffReq {
   leftHex: string
   rightHex: string
+  align?: HexAlignMode
 }
 export interface HexDiffRes {
   rows: HexRow[]
@@ -112,7 +140,17 @@ export interface HexDiffRes {
   identical: boolean
 }
 
+/** 十六进制写回（二进制编辑后落盘） */
+export interface FileWriteHexReq {
+  path: string
+  hex: string
+}
+
 /** 文件夹对比 */
+export type FolderCompareMode = 'content' | 'quick'
+export type FolderFavFilter = 'all' | 'diffs' | 'same' | 'no-orphans' | 'left-newer' | 'right-newer'
+export type SyncPreset = 'update-right' | 'update-left' | 'mirror-right' | 'mirror-left'
+
 export type FolderStatus =
   | 'identical'
   | 'only-left'
@@ -133,6 +171,18 @@ export interface FolderFilter {
   extIgnore: string[]
   ignoreCase: boolean
   ignoreWhitespace: boolean
+  /** 比对模式：content=内容字节比对（默认）；quick=大小+时间戳快检 */
+  compareMode?: FolderCompareMode
+  /** 快检时间戳容差（秒），默认 2 */
+  timeToleranceSec?: number
+  /** 快检忽略整小时时区/夏令时偏差 */
+  ignoreTimezone?: boolean
+}
+export interface SyncPlanItem {
+  rel: string
+  dir: SyncDir
+  op: 'copy' | 'delete'
+  reason: 'newer' | 'orphan' | 'differ'
 }
 export interface FolderScanReq {
   left: string

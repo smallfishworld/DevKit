@@ -131,7 +131,48 @@ export const TERMINAL_THEMES: TerminalTheme[] = [
   terminal('eye-green', 'Soft Green', '#2f4f3a', '#c7edcc', '#2f4f3a', '#a8d8b4', {
     black: '#3a4a3f', red: '#a03d3d', green: '#2a7d43', yellow: '#8a6a1d', blue: '#3a5a8a', magenta: '#7a4a7a', cyan: '#2a6a6a', white: '#2f4f3a',
     brightBlack: '#6a7a6f', brightRed: '#c05757', brightGreen: '#3d9a58', brightYellow: '#a8872e', brightBlue: '#5578ab', brightMagenta: '#9a639a', brightCyan: '#45898c', brightWhite: '#12381f'
-  }, 'DevKit')
+  }, 'DevKit'),
+  // ---------- 调研精选扩展主题（5 款主流深色 + 5 款高口碑浅色） ----------
+  terminal('rose-pine', 'Rosé Pine', '#e0def4', '#191724', '#524f67', '#2a283e', {
+    black: '#26233a', red: '#eb6f92', green: '#31748f', yellow: '#f6c177', blue: '#9ccfd8', magenta: '#c4a7e7', cyan: '#ebbcba', white: '#e0def4',
+    brightBlack: '#6e6a86', brightRed: '#eb6f92', brightGreen: '#31748f', brightYellow: '#f6c177', brightBlue: '#9ccfd8', brightMagenta: '#c4a7e7', brightCyan: '#ebbcba', brightWhite: '#e0def4'
+  }, 'Rosé Pine'),
+  terminal('kanagawa-wave', 'Kanagawa Wave', '#dcd7ba', '#1f1f28', '#c8c093', '#2d4f67', {
+    black: '#090618', red: '#c34043', green: '#76946a', yellow: '#c0a36e', blue: '#7e9cd8', magenta: '#957fb8', cyan: '#6a9589', white: '#c8c093',
+    brightBlack: '#727169', brightRed: '#e82424', brightGreen: '#98bb6c', brightYellow: '#e6c384', brightBlue: '#7fb4ca', brightMagenta: '#938aa9', brightCyan: '#7aa89f', brightWhite: '#dcd7ba'
+  }, 'rebelot'),
+  terminal('everforest-dark', 'Everforest Dark', '#d3c6aa', '#2d353b', '#d3c6aa', '#475258', {
+    black: '#343f44', red: '#e67e80', green: '#a7c080', yellow: '#dbbc7f', blue: '#7fbbb3', magenta: '#d699b6', cyan: '#83c092', white: '#d3c6aa',
+    brightBlack: '#859289', brightRed: '#e67e80', brightGreen: '#a7c080', brightYellow: '#dbbc7f', brightBlue: '#7fbbb3', brightMagenta: '#d699b6', brightCyan: '#83c092', brightWhite: '#f2efdf'
+  }, 'sainnhe'),
+  terminal('night-owl', 'Night Owl', '#d6deeb', '#011627', '#80a4c2', '#1d3b53', {
+    black: '#011627', red: '#ef5350', green: '#22da6e', yellow: '#addb67', blue: '#82aaff', magenta: '#c792ea', cyan: '#21c7a8', white: '#ffffff',
+    brightBlack: '#575656', brightRed: '#ef5350', brightGreen: '#22da6e', brightYellow: '#ffeb95', brightBlue: '#82aaff', brightMagenta: '#c792ea', brightCyan: '#7fdbca', brightWhite: '#ffffff'
+  }, 'Sarah Drasner'),
+  terminal('synthwave-84', "Synthwave '84", '#f0eff1', '#262335', '#ff7edb', '#463465', {
+    black: '#262335', red: '#fe4450', green: '#72f1b8', yellow: '#fede5d', blue: '#03edf9', magenta: '#ff7edb', cyan: '#36f9f6', white: '#f0eff1',
+    brightBlack: '#614d85', brightRed: '#fe4450', brightGreen: '#72f1b8', brightYellow: '#fede5d', brightBlue: '#03edf9', brightMagenta: '#ff7edb', brightCyan: '#36f9f6', brightWhite: '#ffffff'
+  }, 'Robb Owen'),
+  terminal('catppuccin-latte', 'Catppuccin Latte', '#4c4f69', '#eff1f5', '#dc8a78', '#acb0be', {
+    black: '#5c5f77', red: '#d20f39', green: '#40a02b', yellow: '#df8e1d', blue: '#1e66f5', magenta: '#ea76cb', cyan: '#179299', white: '#acb0be',
+    brightBlack: '#6c6f85', brightRed: '#d20f39', brightGreen: '#40a02b', brightYellow: '#df8e1d', brightBlue: '#1e66f5', brightMagenta: '#ea76cb', brightCyan: '#179299', brightWhite: '#bcc0cc'
+  }, 'Catppuccin'),
+  terminal('github-light', 'GitHub Light', '#24292f', '#ffffff', '#0969da', '#b6e3ff', {
+    black: '#24292f', red: '#cf222e', green: '#116329', yellow: '#9a6700', blue: '#0969da', magenta: '#8250df', cyan: '#1b7c83', white: '#6e7781',
+    brightBlack: '#57606a', brightRed: '#a40e26', brightGreen: '#1a7f37', brightYellow: '#bf8700', brightBlue: '#218bff', brightMagenta: '#a475f9', brightCyan: '#3192aa', brightWhite: '#8c959f'
+  }, 'GitHub'),
+  terminal('rose-pine-dawn', 'Rosé Pine Dawn', '#575279', '#faf4ed', '#cecacd', '#dfdad9', {
+    black: '#f2e9e1', red: '#b4637a', green: '#286983', yellow: '#ea9d34', blue: '#56949f', magenta: '#907aa9', cyan: '#d7827e', white: '#575279',
+    brightBlack: '#9893a5', brightRed: '#b4637a', brightGreen: '#286983', brightYellow: '#ea9d34', brightBlue: '#56949f', brightMagenta: '#907aa9', brightCyan: '#d7827e', brightWhite: '#575279'
+  }, 'Rosé Pine'),
+  terminal('gruvbox-light', 'Gruvbox Light', '#3c3836', '#fbf1c7', '#3c3836', '#d5c4a1', {
+    black: '#fbf1c7', red: '#cc241d', green: '#98971a', yellow: '#d79921', blue: '#458588', magenta: '#b16286', cyan: '#689d6a', white: '#7c6f64',
+    brightBlack: '#928374', brightRed: '#9d0006', brightGreen: '#79740e', brightYellow: '#b57614', brightBlue: '#076678', brightMagenta: '#8f3f71', brightCyan: '#427b58', brightWhite: '#3c3836'
+  }, 'morhetz'),
+  terminal('tokyo-night-day', 'Tokyo Night Day', '#3760bf', '#e1e2e7', '#3760bf', '#b7c1e3', {
+    black: '#b4b5b9', red: '#f52a65', green: '#587539', yellow: '#8c6c3e', blue: '#2e7de9', magenta: '#9854f1', cyan: '#007197', white: '#6172b0',
+    brightBlack: '#a1a6c5', brightRed: '#f52a65', brightGreen: '#587539', brightYellow: '#8c6c3e', brightBlue: '#2e7de9', brightMagenta: '#9854f1', brightCyan: '#007197', brightWhite: '#3760bf'
+  }, 'enkia')
 ]
 
 export const themeRegistry = new ThemeRegistry(TERMINAL_THEMES)

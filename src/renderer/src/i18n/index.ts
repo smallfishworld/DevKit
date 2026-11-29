@@ -10,6 +10,7 @@ import { bridgeUiMessages } from './bridge-ui'
 import { macroUiMessages } from './macro-ui'
 import { pluginsUiMessages } from './plugins-ui'
 import { serialUiMessages } from './serial-ui'
+import { sftpLogUiMessages } from './sftp-log-ui'
 
 export const messages = {
   'zh-CN': {
@@ -22,6 +23,7 @@ export const messages = {
     ...macroUiMessages['zh-CN'],
     ...pluginsUiMessages['zh-CN'],
     ...serialUiMessages['zh-CN'],
+    ...sftpLogUiMessages['zh-CN'],
     common: { close: '关闭', current: '当前' },
     language: { label: '界面语言', zhCN: '简体中文', en: 'English' },
     settings: {
@@ -50,6 +52,7 @@ export const messages = {
     ...macroUiMessages.en,
     ...pluginsUiMessages.en,
     ...serialUiMessages.en,
+    ...sftpLogUiMessages.en,
     common: { close: 'Close', current: 'Current' },
     language: { label: 'Language', zhCN: '简体中文', en: 'English' },
     settings: {

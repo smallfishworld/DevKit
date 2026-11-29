@@ -14,7 +14,9 @@ export const toolUiMessages = {
       endian: { name: '大小端转换', description: 'LE / BE 多宽度解释与字节交换' },
       diff: { name: '文本对比', description: '文本 / 文件夹 / 十六进制对比' },
       color: { name: '取色器', description: '截屏取色与坐标拾取' },
-      bridge: { name: '串口TCP桥接', description: '8 通道串口 ⇄ TCP 透传' }
+      bridge: { name: '串口TCP桥接', description: '8 通道串口 ⇄ TCP 透传' },
+      sftp: { name: 'SFTP 文件管理', description: '双栏本地 ⇄ 远端 SFTP 传输与权限管理' },
+      logviewer: { name: '超大日志分析', description: '流式索引超大日志，布尔/正则分屏过滤与耗时统计' }
     },
     home: {
       title: '工具箱', subtitle: '选择连接会话或独立开发工具', searchAria: '搜索工具',
@@ -117,7 +119,9 @@ export const toolUiMessages = {
       endian: { name: 'Endian Converter', description: 'Interpret LE/BE values and swap bytes at multiple widths' },
       diff: { name: 'Compare', description: 'Compare text, folders, and hexadecimal data' },
       color: { name: 'Color Picker', description: 'Pick screen colors and coordinates' },
-      bridge: { name: 'Serial–TCP Bridge', description: 'Eight-channel serial ⇄ TCP passthrough' }
+      bridge: { name: 'Serial–TCP Bridge', description: 'Eight-channel serial ⇄ TCP passthrough' },
+      sftp: { name: 'SFTP Manager', description: 'Dual-pane local ⇄ remote SFTP transfer and chmod' },
+      logviewer: { name: 'Large Log Analyzer', description: 'Stream-indexed huge log viewer with split filter and timing delta' }
     },
     home: {
       title: 'Toolbox', subtitle: 'Choose a connection session or standalone development tool', searchAria: 'Search tools',

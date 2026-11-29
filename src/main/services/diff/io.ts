@@ -3,7 +3,8 @@
  */
 import { promises as fs } from 'node:fs'
 import iconv from 'iconv-lite'
-import type { BinDetect, DiffEncoding, FileReadReq, FileReadRes, FileWriteReq, FileWriteRes } from '../../../shared/diff'
+import type { BinDetect, DiffEncoding, FileReadReq, FileReadRes, FileWriteHexReq, FileWriteReq, FileWriteRes } from '../../../shared/diff'
+import { hexToBytes } from '../../../shared/hexdiff'
 import { toHex } from '../../../shared/hexutil'
 
 /** 文本读取上限（超出视为过大，仅回截断标记） */
@@ -98,6 +99,17 @@ export async function writeFileRes(req: FileWriteReq): Promise<FileWriteRes> {
   try {
     const buf = iconv.encode(req.content, req.encoding)
     await fs.writeFile(req.path, buf)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** 写回二进制文件（十六进制编辑保存用） */
+export async function writeHexRes(req: FileWriteHexReq): Promise<FileWriteRes> {
+  try {
+    const bytes = hexToBytes(req.hex)
+    await fs.writeFile(req.path, Buffer.from(bytes))
     return { ok: true }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }

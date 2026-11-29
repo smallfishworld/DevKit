@@ -8,12 +8,18 @@ import {
 import { DEFAULT_APPEARANCE_SETTINGS } from '../src/shared/theme.ts'
 import { termPanelPalette, termPanelPaletteVars, relativeLuminance, uiThemeFromTerminal } from '../src/shared/theme.ts'
 
-assert.ok(TERMINAL_THEMES.length >= 10)
+assert.ok(TERMINAL_THEMES.length >= 28)
 assert.equal(DEFAULT_APPEARANCE_SETTINGS.uiTheme, 'devkit-dark')
 assert.equal(DEFAULT_APPEARANCE_SETTINGS.terminalTheme, 'devkit-default')
 
 const registry = new ThemeRegistry(TERMINAL_THEMES)
 assert.equal(registry.getTerminal('nord')?.name, 'Nord')
+assert.equal(registry.getTerminal('rose-pine')?.name, 'Rosé Pine')
+assert.equal(registry.getTerminal('kanagawa-wave')?.name, 'Kanagawa Wave')
+assert.equal(registry.getTerminal('catppuccin-latte')?.name, 'Catppuccin Latte')
+assert.equal(uiThemeFromTerminal(registry.getTerminal('catppuccin-latte')).mode, 'light')
+assert.equal(uiThemeFromTerminal(registry.getTerminal('github-light')).mode, 'light')
+assert.equal(uiThemeFromTerminal(registry.getTerminal('everforest-dark')).mode, 'dark')
 
 const ansiKeys = [
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
