@@ -3,13 +3,12 @@ import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 
 import { join } from 'node:path'
 import { APP_UPDATES, APP_UPDATES_PANEL, applyFailureMessage, createSpeedEstimator, type UpdateState } from '../../../shared/app-updates'
 import { emitToolEvent, getMainWindow, type ToolService } from '../../ipc'
-import { GitHubReleases, RELEASE_HOME, RateLimitError, packageName, readPendingUpdate, sanitizeMirrors, type ReleaseResult, type UpdatePackage } from './github'
+import { GitHubReleases, RELEASE_HOME, RateLimitError, packageName, readPendingUpdate, sanitizeMirrors, type UpdatePackage } from './github'
 import { getSection } from '../macro/configStore'
 import { cleanUpdateHandoffs, getInstallTarget, prepareUpdate, reportLeftoverFiles, UpdatePreparationError, verifyUpdateFile, type InstallTarget } from './install'
 import { getAppLocale, mainText } from '../../app-locale'
 
-// 12 小时一次：GitHub API 匿名配额按出口 IP 共享（企业 NAT 下尤甚），降频减少配额消耗
-const CHECK_INTERVAL = 12 * 60 * 60 * 1000
+const CHECK_INTERVAL = 60 * 1000
 
 export class AppUpdateService implements ToolService {
   private state: UpdateState
@@ -41,18 +40,21 @@ export class AppUpdateService implements ToolService {
   }
 
   start(): void {
-    if (this.target) this.schedule(8000)
+    if (this.target) this.schedule(8000, true)
   }
 
   dispose(): void {
     clearTimeout(this.timer)
+    this.timer = undefined
   }
 
-  private schedule(delay: number): void {
+  private schedule(delay: number, startup = false): void {
     this.timer = setTimeout(() => {
-      // 等工作台出现之后再提示：上次更新没能放回程序目录的用户文件留在哪里
-      void reportLeftoverFiles(this.target)
-      void this.check().finally(() => this.schedule(CHECK_INTERVAL))
+      // 工作台出现后只提示一次上次更新遗留的用户文件。
+      if (startup) void reportLeftoverFiles(this.target)
+      void this.check(true).finally(() => {
+        if (this.timer) this.schedule(CHECK_INTERVAL)
+      })
     }, delay)
     this.timer.unref()
   }
@@ -99,29 +101,13 @@ export class AppUpdateService implements ToolService {
     }
   }
 
-  /** 优先走 API；被限流时切换发布页回退通道，回退也拿不到校验信息则提示手动下载 */
-  private async resolveUpdate(): Promise<ReleaseResult> {
-    try {
-      return await this.feed.latest(this.current, this.target?.format)
-    } catch (error) {
-      if (!(error instanceof RateLimitError)) throw error
-      try {
-        const fallback = await this.feed.fallbackLatest(this.current, this.target?.format)
-        if (fallback) return fallback
-      } catch {
-        // 回退通道网络失败 → 走统一限流提示
-      }
-      throw new RateLimitError()
-    }
-  }
-
-  private async check(): Promise<UpdateState> {
+  private async check(background = false): Promise<UpdateState> {
     await this.initialized
     if (this.busy || this.state.phase === 'ready' || this.state.phase === 'preparing') return this.state
     this.busy = true
-    this.setState({ phase: 'checking' })
+    if (!background) this.setState({ phase: 'checking' })
     try {
-      const result = await this.resolveUpdate()
+      const result = await this.feed.checkLatest(this.current, this.target?.format)
       this.candidate = result.status === 'available' ? result.update : undefined
       this.setState(result.status === 'available'
         ? { phase: 'available', release: result.update, installable: Boolean(this.target) }

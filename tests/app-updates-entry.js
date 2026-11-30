@@ -360,7 +360,7 @@ test('update entry exposes notices for a newer version and verified download', (
   assert.equal(updateNotice({ phase: 'idle' }), '')
 })
 
-test('rate-limited API falls back to the quota-free release page channel', async () => {
+test('the official release page supports a verified download without API quota', async () => {
   const api = 'https://api.github.com/repos/smallfishworld/DevKit/releases/latest'
   const page = 'https://github.com/smallfishworld/DevKit/releases/latest'
   const downloadUrl = 'https://github.com/smallfishworld/DevKit/releases/download/v0.12.0/DevKit-win-x64.zip'
@@ -379,14 +379,21 @@ test('rate-limited API falls back to the quota-free release page channel', async
       `<body><include-fragment>${section}</include-fragment></body></html>`
   }
   // sidecar: undefined=正常边车 / null=404（旧版本发布）/ 其他字符串=损坏内容
-  const makeStub = ({ sidecar, tag, body } = {}) => async (url, init) => {
-    if (url === api) return new Response(null, { status: 403, headers: { 'x-ratelimit-reset': '1795485219' } })
+  const makeStub = ({ sidecar, tag = 'v0.12.0', body, pageStatus = 200, packageMissing = false, pageUrl, apiStatus = 200, onApi = () => {} } = {}) => async (url, init) => {
+    if (url === api) {
+      onApi()
+      return new Response(apiStatus === 200 ? JSON.stringify(release) : null, { status: apiStatus })
+    }
     if (url === page) {
       assert.equal(init.redirect, 'follow')
-      return new Response(tagPage(tag ?? 'v0.12.0', body), { headers: { 'content-type': 'text/html' } })
+      const response = new Response(tagPage(tag, body), { status: pageStatus, headers: { 'content-type': 'text/html' } })
+      Object.defineProperty(response, 'url', { value: pageUrl ?? `https://github.com/smallfishworld/DevKit/releases/tag/${tag}` })
+      return response
     }
     assert.equal(init.redirect, 'follow')
-    if (url === downloadUrl) return new Response(data, { headers: { 'content-length': String(data.length) } })
+    if (url === downloadUrl) return packageMissing
+      ? new Response(null, { status: 404 })
+      : new Response(data, { headers: { 'content-length': String(data.length) } })
     if (url === downloadUrl + '.sha256') {
       if (sidecar === null) return new Response(null, { status: 404 })
       return new Response(sidecar ?? `${hash}  DevKit-win-x64.zip\n`)
@@ -394,10 +401,9 @@ test('rate-limited API falls back to the quota-free release page channel', async
     throw new Error('unexpected fetch ' + url)
   }
 
-  const client = new GitHubReleases(makeStub())
-  // API 限流 → 类型化错误（触发调用方回退）
-  await assert.rejects(client.latest('0.9.0', 'zip'), RateLimitError)
-  const fallback = await client.fallbackLatest('0.9.0', 'zip')
+  const noApi = () => assert.fail('healthy release page should not call the API')
+  const client = new GitHubReleases(makeStub({ onApi: noApi }))
+  const fallback = await client.checkLatest('0.9.0', 'zip')
   assert.equal(fallback.status, 'available')
   assert.equal(fallback.update.version, '0.12.0')
   assert.equal(fallback.update.tag, 'v0.12.0')
@@ -406,7 +412,7 @@ test('rate-limited API falls back to the quota-free release page channel', async
   // 发布说明从 tag 页正文提取：真实内容 + 实体解码 + 列表圆点，截到「下载」小节，不含占位文案
   assert.equal(fallback.update.notes, 'DevKit v0.12.0\n工作台\n\n• 新增分屏：标题 "A | B"、单个关闭按钮\n• 分隔条默认严格均分\n内嵌说明块')
   // 无分发格式时与 API 只读路径同形（bytes/hash 置空），说明同样取真实内容
-  const loose = await client.fallbackLatest('0.9.0')
+  const loose = await client.latestFromReleasePage('0.9.0')
   assert.deepEqual(loose, {
     status: 'available',
     update: { version: '0.12.0', tag: 'v0.12.0', notes: fallback.update.notes, bytes: 0, hash: '' }
@@ -421,20 +427,46 @@ test('rate-limited API falls back to the quota-free release page channel', async
     await rm(temp, { force: true, recursive: true })
   }
 
-  // 非更新 tag / 未 newer / 无边车 / 边车损坏 → 回退放弃
+  // 非稳定 tag / 非官方跳转都不接受，缺少附件时等待 CI 上传。
   const wrongTag = new GitHubReleases(makeStub({ tag: 'v0.12.0-beta.1' }))
-  assert.equal(await wrongTag.fallbackLatest('0.9.0', 'zip'), undefined)
-  assert.equal((await client.fallbackLatest('0.12.0', 'zip')).status, 'current')
-  const noSidecar = new GitHubReleases(makeStub({ sidecar: null }))
-  assert.equal(await noSidecar.fallbackLatest('0.9.0', 'zip'), undefined)
-  const badSidecar = new GitHubReleases(makeStub({ sidecar: 'not-a-hash' }))
-  assert.equal(await badSidecar.fallbackLatest('0.9.0', 'zip'), undefined)
+  assert.equal(await wrongTag.latestFromReleasePage('0.9.0', 'zip'), undefined)
+  const otherPage = new GitHubReleases(makeStub({ pageUrl: 'https://github.com/other/DevKit/releases/tag/v0.12.0' }))
+  assert.equal(await otherPage.latestFromReleasePage('0.9.0', 'zip'), undefined)
+  assert.equal((await client.checkLatest('0.12.0', 'zip')).status, 'current')
+  for (const missing of [{ sidecar: null }, { sidecar: hash + 'a' }, { packageMissing: true }]) {
+    const publishing = new GitHubReleases(makeStub({ ...missing, onApi: noApi }))
+    assert.equal((await publishing.checkLatest('0.9.0', 'zip')).status, 'publishing')
+  }
+
+  let ready = false
+  const uploading = new GitHubReleases((url, init) =>
+    makeStub({ sidecar: ready ? undefined : null, onApi: noApi })(url, init))
+  assert.equal((await uploading.checkLatest('0.9.0', 'zip')).status, 'publishing')
+  ready = true
+  assert.equal((await uploading.checkLatest('0.9.0', 'zip')).status, 'available')
+
+  let pageStatus = 503
+  let apiCalls = 0
+  const intermittentlyOffline = new GitHubReleases((url, init) =>
+    makeStub({ pageStatus, onApi: () => { apiCalls++ } })(url, init))
+  assert.equal((await intermittentlyOffline.checkLatest('0.9.0', 'zip')).status, 'available')
+  assert.equal(apiCalls, 1)
+  assert.equal((await intermittentlyOffline.checkLatest('0.9.0', 'zip')).status, 'available')
+  assert.equal(apiCalls, 1)
+  pageStatus = 200
+  assert.equal((await intermittentlyOffline.checkLatest('0.9.0', 'zip')).status, 'available')
+  assert.equal(apiCalls, 1)
+
+  const limited = new GitHubReleases(makeStub({ pageStatus: 503, apiStatus: 429, onApi: () => { apiCalls++ } }))
+  await assert.rejects(limited.checkLatest('0.9.0', 'zip'), RateLimitError)
+  await assert.rejects(limited.checkLatest('0.9.0', 'zip'), RateLimitError)
+  assert.equal(apiCalls, 2)
   // 页面结构变化（无正文容器）或正文为空：更新信息照常可用，说明落到占位文案
   for (const body of ['none', 'empty']) {
     const broken = new GitHubReleases(makeStub({ body }))
-    const result = await broken.fallbackLatest('0.9.0')
+    const result = await broken.latestFromReleasePage('0.9.0')
     assert.equal(result.status, 'available')
-    assert.equal(result.update.notes, 'GitHub API 暂时限流，本次更新信息通过发布页回退通道获取。')
+    assert.equal(result.update.notes, '未能读取发布说明，请到 GitHub 发布页查看。')
   }
 })
 

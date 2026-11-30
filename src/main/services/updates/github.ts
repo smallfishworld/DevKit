@@ -19,13 +19,9 @@ export interface UpdatePackage extends UpdateRelease {
 }
 
 const RELEASE_LATEST = `${RELEASE_HOME}/latest`
-/**
- * tag 页里的版本提取：`releases/latest` 跳转后的页面（canonical / og:url 均带 /releases/tag/<tag>）。
- * Electron 的 net.fetch 以 redirect:'manual' 请求时拿不到 302 的 Location（直接取消跳转），
- * 只能 follow 到 tag 页再从 HTML 里解析；版本段后禁止再出现字母数字连字符，避免把
- * `v0.12.0-beta.1` 截成 `v0.12.0`。
- */
-const TAG_IN_PAGE = /releases\/tag\/(v?(?:0|[1-9]\d{0,14})\.(?:0|[1-9]\d{0,14})\.(?:0|[1-9]\d{0,14}))(?=[^0-9A-Za-z._-]|$)/
+// 仅信任官方最新发布页的最终 tag URL；不从正文提取其他版本的链接。
+const TAG_PATH = /^\/smallfishworld\/DevKit\/releases\/tag\/(v?[^/]+)$/
+const API_FALLBACK_INTERVAL = 15 * 60 * 1000
 /** 发布正文容器（GitHub 渲染发布说明的位置） */
 const BODY_CONTENT_ANCHOR = 'data-test-selector="body-content"'
 /** 说明里「下载」小节标题行：与 API 路径按 `## 下载` 截断同义 */
@@ -82,7 +78,7 @@ export function releaseNotesFromTagPage(html: string): string | undefined {
 }
 
 /** API 匿名配额耗尽时，更新信息改走发布页回退通道（github.com 网页端点无 API 配额限制） */
-const FALLBACK_NOTES = 'GitHub API 暂时限流，本次更新信息通过发布页回退通道获取。'
+const FALLBACK_NOTES = '未能读取发布说明，请到 GitHub 发布页查看。'
 
 /** API 403/429 或退避期内抛出；调用方以此触发发布页回退通道 */
 export class RateLimitError extends Error {
@@ -291,12 +287,41 @@ export function parseRelease(value: unknown, current: string, format?: PackageFo
 export class GitHubReleases {
   private cached?: { etag: string | null; body: unknown }
   private retryAfter = 0
+  private apiFallback?: {
+    nextAt: number
+    key: string
+    outcome: { result: ReleaseResult } | { error: unknown }
+  }
 
   constructor(
     private readonly fetch: Fetch,
     /** 测速窗口、提前量与无数据超时；测试注入短时长 */
     private readonly timing = { probeMs: PROBE_MS, probeBytes: PROBE_BYTES, idleMs: IDLE_MS }
   ) {}
+
+  /** 每次先查 Releases 网页；网页不可用时才用 API，每个进程最多每 15 分钟补查一次。 */
+  async checkLatest(current: string, format?: PackageFormat): Promise<ReleaseResult> {
+    const web = await this.latestFromReleasePage(current, format).catch(() => undefined)
+    if (web) return web
+
+    const key = `${current}:${format ?? ''}`
+    const previous = this.apiFallback
+    if (previous && Date.now() < previous.nextAt) {
+      if (previous.key !== key) throw new Error('GitHub 发布页暂不可用。')
+      if ('error' in previous.outcome) throw previous.outcome.error
+      return previous.outcome.result
+    }
+
+    const nextAt = Date.now() + API_FALLBACK_INTERVAL
+    try {
+      const result = await this.latest(current, format)
+      this.apiFallback = { nextAt, key, outcome: { result } }
+      return result
+    } catch (error) {
+      this.apiFallback = { nextAt, key, outcome: { error } }
+      throw error
+    }
+  }
 
   async latest(current: string, format?: PackageFormat): Promise<ReleaseResult> {
     if (Date.now() < this.retryAfter) throw new RateLimitError()
@@ -324,48 +349,44 @@ export class GitHubReleases {
   }
 
   /**
-   * API 被限时的零配额回退通道（全程 github.com 网页端点，无 API 配额；跳转一律 follow）：
-   * 1. `releases/latest` follow 到最新稳定版 tag 页，从页面里的 `/releases/tag/<tag>` 解析版本；
-   * 2. 包大小取自发布直链响应的 Content-Length；
-   * 3. SHA-256 取自随包上传的 `<包名>.sha256` 边车附件（CI 发布时生成）。
-   * 拿不到页面、包大小或边车哈希时返回 undefined，调用方提示手动下载。
+   * 官方发布网页和附件端点不消耗 GitHub API 配额。
+   * 新版仍在上传时返回 publishing；缺少有效校验文件时不提供应用内下载。
    */
-  async fallbackLatest(current: string, format?: PackageFormat): Promise<ReleaseResult | undefined> {
+  async latestFromReleasePage(current: string, format?: PackageFormat): Promise<ReleaseResult | undefined> {
     const response = await this.fetch(RELEASE_LATEST, {
       headers: { 'User-Agent': `DevKit/${current}` }, redirect: 'follow', signal: AbortSignal.timeout(12_000)
     })
-    if (!response.ok) {
+    const page = response.url ? new URL(response.url) : undefined
+    const tag = page?.origin === 'https://github.com' ? TAG_PATH.exec(page.pathname)?.[1] : undefined
+    const version = tag?.replace(/^v/, '')
+    if (!response.ok || !tag || !version || !VERSION.test(version)) {
       await response.body?.cancel()
       return undefined
     }
-    // 同一份页面既解析版本号也提取发布说明（零额外请求）；提取失败落到占位文案
-    const html = await response.text()
-    const tag = TAG_IN_PAGE.exec(html)?.[1]
-    const version = tag?.replace(/^v/, '')
-    if (!version || !VERSION.test(version)) return undefined
-    const notes = releaseNotesFromTagPage(html) ?? FALLBACK_NOTES
-    if (!isNewerVersion(version, current)) return { status: 'current' }
-    const normalizedTag = `v${version}`
-    if (!format) {
-      return { status: 'available', update: { version, tag: normalizedTag, notes, bytes: 0, hash: '' } }
+    if (!isNewerVersion(version, current)) {
+      await response.body?.cancel()
+      return { status: 'current' }
     }
-    const assetUrl = `${RELEASE_HOME}/download/${normalizedTag}/${packageName(format)}`
-    const bytes = await this.probeContentLength(assetUrl)
-    if (!bytes) return undefined
-    const sidecar = await this.fetchAsset(`${assetUrl}.sha256`, AbortSignal.timeout(12_000))
-    const text = sidecar.ok ? (await sidecar.text()).slice(0, 2048) : ''
-    const hash = /^([a-f\d]{64})/i.exec(text)?.[1]
-    if (!hash) return undefined
-    const update = readPendingUpdate({ version, tag: normalizedTag, notes, bytes, hash }, current)
-    return update ? { status: 'available', update } : undefined
-  }
+    const notes = releaseNotesFromTagPage(await response.text()) ?? FALLBACK_NOTES
+    if (!format) return { status: 'available', update: { version, tag, notes, bytes: 0, hash: '' } }
 
-  /** GET 发布直链只取 Content-Length（不消费正文），应用内下载时按字节与哈希双重校验 */
-  private async probeContentLength(url: string): Promise<number | undefined> {
-    const response = await this.fetchAsset(url, AbortSignal.timeout(12_000))
-    const size = Number(response.headers.get('content-length'))
-    void response.body?.cancel()
-    return Number.isSafeInteger(size) && size > 0 ? size : undefined
+    const assetUrl = `${RELEASE_HOME}/download/${tag}/${packageName(format)}`
+    const sidecar = await this.fetchAsset(`${assetUrl}.sha256`, AbortSignal.timeout(12_000))
+    if (!sidecar.ok) {
+      await sidecar.body?.cancel()
+      return sidecar.status === 404 ? { status: 'publishing' } : undefined
+    }
+    const text = (await sidecar.text()).trim()
+    const hash = /^([a-f\d]{64})(?:[ \t]+[^\r\n]+)?$/i.exec(text)?.[1]?.toLowerCase()
+    if (!hash) return { status: 'publishing' }
+
+    // 只取包大小、不消费正文；真正下载时仍核对字节数和 SHA-256。
+    const asset = await this.fetchAsset(assetUrl, AbortSignal.timeout(12_000))
+    const bytes = Number(asset.headers.get('content-length'))
+    await asset.body?.cancel()
+    if (!asset.ok) return asset.status === 404 ? { status: 'publishing' } : undefined
+    const update = readPendingUpdate({ version, tag, notes, bytes, hash }, current)
+    return update ? { status: 'available', update } : { status: 'publishing' }
   }
 
   /**
