@@ -244,3 +244,79 @@ export function matchRowHighlight(line: string, rules: HighlightRule[]): Highlig
   }
   return null
 }
+
+/** 虚拟滚动安全高度上限（远低于 Chromium Blink ~33.5M px 与 float32 16.7M 精度上限） */
+export const LOG_MAX_SCROLL_H = 15_000_000
+
+export interface VirtualScrollMetrics {
+  totalH: number
+  spacerH: number
+  isScaled: boolean
+  maxVirtualTop: number
+  maxScrollTop: number
+}
+
+/** 计算虚拟滚动几何参数（百万行以上自动启用平滑比例映射） */
+export function computeVirtualMetrics(
+  totalItems: number,
+  rowHeight: number,
+  viewportHeight: number,
+  maxScrollH = LOG_MAX_SCROLL_H
+): VirtualScrollMetrics {
+  const safeItems = Math.max(0, totalItems)
+  const safeVh = Math.max(0, viewportHeight)
+  const totalH = safeItems * rowHeight
+  const spacerH = Math.min(totalH, maxScrollH)
+  const isScaled = totalH > maxScrollH
+  const maxVirtualTop = Math.max(0, totalH - safeVh)
+  const maxScrollTop = Math.max(0, spacerH - safeVh)
+  return { totalH, spacerH, isScaled, maxVirtualTop, maxScrollTop }
+}
+
+export function scrollTopToVirtualTop(scrollTop: number, m: VirtualScrollMetrics): number {
+  if (!m.isScaled || m.maxScrollTop <= 0) {
+    return Math.max(0, Math.min(scrollTop, m.maxVirtualTop))
+  }
+  const clamped = Math.max(0, Math.min(scrollTop, m.maxScrollTop))
+  return (clamped / m.maxScrollTop) * m.maxVirtualTop
+}
+
+export function virtualTopToScrollTop(virtualTop: number, m: VirtualScrollMetrics): number {
+  if (!m.isScaled || m.maxVirtualTop <= 0) {
+    return Math.max(0, Math.min(virtualTop, m.maxScrollTop))
+  }
+  const clamped = Math.max(0, Math.min(virtualTop, m.maxVirtualTop))
+  return (clamped / m.maxVirtualTop) * m.maxScrollTop
+}
+
+/**
+ * 计算虚拟窗口内实际已渲染首项的 translateY 偏移：
+ * - 非缩放模式：严格锁定为 firstZeroIdx * rowHeight，与实时 scrollTop 解耦，彻底杜绝异步取数期间的回弹抖动
+ * - 缩放模式：根据当前 scrollTop 与 virtualTop 的差值精确定位到对应视口像素
+ */
+export function computeWindowOffsetY(
+  firstZeroIdx: number,
+  rowHeight: number,
+  scrollTop: number,
+  virtualTop: number,
+  isScaled: boolean
+): number {
+  const naturalY = firstZeroIdx * rowHeight
+  if (!isScaled) return naturalY
+  return scrollTop + (naturalY - virtualTop)
+}
+
+/** 判断闭区间缓存 [bufStart, bufEnd]（0-based）是否覆盖当前视口 [visStart, visEnd] 及预留边界 */
+export function isBufferCovering(
+  bufStart: number,
+  bufEnd: number,
+  visStart: number,
+  visEnd: number,
+  totalItems: number,
+  margin: number
+): boolean {
+  if (totalItems <= 0 || bufEnd < bufStart) return false
+  const needStart = Math.max(0, visStart - margin)
+  const needEnd = Math.min(totalItems - 1, visEnd + margin)
+  return bufStart <= needStart && bufEnd >= needEnd
+}

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
  * 超大日志分析器（对标 Klogg / glogg）：
- * - 磁盘稀疏索引 + 虚拟滚动：流畅浏览数百 MB ~ GB 级日志（零全量内存加载）
- * - 上下分屏：上方全量日志 + 下方过滤命中区（支持布尔 AND/OR/NOT 与正则，点击命中行秒跳原文上下文）
- * - 多规则关键词彩色高亮（可实时增删开关）
- * - 嵌入式耗时分析：点击行设基准 A，Shift+点击（或点 ⏱）另一行自动计算精确时间差 Δt
+ * - 磁盘稀疏索引 + 两级缓冲虚拟滚动（IPC 预取缓存 + DOM 滞回切片 + 原子位移锁定 + 百万行比例映射）
+ * - 上下分屏：上方全量日志 + 下方过滤命中区（支持布尔 AND/OR/NOT 与正则，点击命中行预取上下文后秒跳并聚焦主窗格）
+ * - 键盘上下/翻页/Home/End 平滑浏览上下文；多规则关键词彩色高亮（预分配样式引用，零每帧重分配）
+ * - 嵌入式耗时分析：点击行设基准 A，Shift+点击另一行自动计算精确时间差 Δt
  * - 支持一键打开 DevKit 串口/SSH 历史日志，以及 tail -f 实时追踪追加
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
@@ -13,9 +13,14 @@ import { usePanelMessage } from '@renderer/composables/panelOverlays'
 import { Download, FolderOpened, MagicStick, Refresh, Search, Timer } from '@element-plus/icons-vue'
 import type { DiffEncoding } from '../../../shared/diff'
 import {
+  computeVirtualMetrics,
+  computeWindowOffsetY,
   DEFAULT_HIGHLIGHT_RULES,
   extractTimestampMs,
   formatDurationMs,
+  isBufferCovering,
+  scrollTopToVirtualTop,
+  virtualTopToScrollTop,
   type HighlightRule,
   type LogLineItem,
   type LogOpenRes,
@@ -31,6 +36,16 @@ function call<T>(action: string, payload: unknown = {}): Promise<T> {
   return window.api.invoke('logviewer', action, props.panelId, payload) as Promise<T>
 }
 
+// ---------- 虚拟滚动常量 ----------
+const ROW_H = 22
+/** DOM 层上下超扫行数与滞回边界（小幅滚轮/上下键不触发 Vue 重渲染） */
+const DOM_OVERSCAN = 28
+const DOM_MARGIN = 10
+/** IPC 预取缓存上下超扫行数与后台预取阈值（跳转后 ±75 行浏览零 IPC） */
+const FETCH_OVERSCAN = 120
+const FETCH_MARGIN = 45
+const EMPTY_STYLE: Record<string, string> = {}
+
 // ---------- 文件状态 ----------
 const filePath = ref('')
 const enc = ref<DiffEncoding>('auto')
@@ -41,7 +56,7 @@ const tailLive = ref(false)
 const recentLogs = ref<LogRecentItem[]>([])
 const dropOver = ref(false)
 
-// ---------- 高亮规则 ----------
+// ---------- 高亮规则（预分配稳定样式对象，避免每帧分配新对象） ----------
 const rules = ref<HighlightRule[]>(DEFAULT_HIGHLIGHT_RULES.map((r) => ({ ...r })))
 const newRulePattern = ref('')
 const newRuleColor = ref('#d2a8ff')
@@ -64,21 +79,21 @@ function removeRule(id: string): void {
   rules.value = rules.value.filter((r) => r.id !== id)
 }
 
-/** 预编译高亮规则，避免每帧滚动重复构造 RegExp */
 const compiledRules = computed(() => {
-  const out: Array<{ test: (line: string) => boolean; color: string; bg: string }> = []
+  const out: Array<{ test: (line: string) => boolean; style: Record<string, string> }> = []
   for (const r of rules.value) {
     if (!r.enabled || !r.pattern.trim()) continue
+    const style: Record<string, string> = { color: r.color, backgroundColor: r.bg }
     if (r.isRegex) {
       try {
         const re = new RegExp(r.pattern, 'i')
-        out.push({ test: (line) => re.test(line), color: r.color, bg: r.bg })
+        out.push({ test: (line) => re.test(line), style })
       } catch {
         /* 忽略非法正则 */
       }
     } else {
       const needle = r.pattern.toLowerCase()
-      out.push({ test: (line) => line.toLowerCase().includes(needle), color: r.color, bg: r.bg })
+      out.push({ test: (line) => line.toLowerCase().includes(needle), style })
     }
   }
   return out
@@ -86,74 +101,310 @@ const compiledRules = computed(() => {
 
 function rowStyle(text: string): Record<string, string> {
   for (const r of compiledRules.value) {
-    if (r.test(text)) return { color: r.color, backgroundColor: r.bg }
+    if (r.test(text)) return r.style
   }
-  return {}
+  return EMPTY_STYLE
 }
 
-// ---------- 上窗格：全量日志虚拟滚动 ----------
-const ROW_H = 22
-const OVERSCAN = 18
+/** 估算宽行最小像素宽度（单调递增，避免纵向滚动时横向滚动条收缩拉回 scrollLeft） */
+function growMinWidth(lines: LogLineItem[], target: { value: number }): void {
+  let maxLen = 0
+  for (const it of lines) {
+    if (it.text.length > maxLen) maxLen = it.text.length
+  }
+  if (maxLen > 80) {
+    const est = Math.min(24_000, Math.ceil(maxLen * 7.6) + 96)
+    if (est > target.value) target.value = est
+  }
+}
+
+// ---------- 上窗格：全量日志两级缓冲虚拟滚动 ----------
 const mainBox = ref<HTMLElement | null>(null)
-const mainScrollTop = ref(0)
 const mainViewportH = ref(360)
 const mainLines = shallowRef<LogLineItem[]>([])
+const mainRenderedFirstIdx = ref(0)
+const mainScaledScrollTop = ref(0)
+const mainScaledVirtualTop = ref(0)
+const mainMinWidthPx = ref(0)
 const activeLine = ref<number>(-1)
 const flashLine = ref<number>(-1)
 const gotoInput = ref('')
 
-const mainTotalH = computed(() => totalLines.value * ROW_H)
-const mainStart = computed(() => Math.max(1, Math.floor(mainScrollTop.value / ROW_H) - OVERSCAN + 1))
-const mainCount = computed(() => Math.ceil(mainViewportH.value / ROW_H) + OVERSCAN * 2)
-const mainOffsetY = computed(() => (mainStart.value - 1) * ROW_H)
+const mainMetrics = computed(() => computeVirtualMetrics(totalLines.value, ROW_H, mainViewportH.value))
+const mainOffsetY = computed(() =>
+  computeWindowOffsetY(
+    mainRenderedFirstIdx.value,
+    ROW_H,
+    mainScaledScrollTop.value,
+    mainScaledVirtualTop.value,
+    mainMetrics.value.isScaled
+  )
+)
 
-let mainFetchSeq = 0
-async function fetchMainWindow(): Promise<void> {
-  if (totalLines.value === 0) {
-    mainLines.value = []
-    return
-  }
-  const seq = ++mainFetchSeq
-  const res = await call<{ ok: boolean; lines: LogLineItem[] }>('slice', {
-    startLine: mainStart.value,
-    count: mainCount.value
-  })
-  if (seq !== mainFetchSeq || !res.ok) return
-  mainLines.value = res.lines
+// 非响应式高频状态：非缩放模式下小幅滚动零 Vue 响应式触发
+let curMainScrollTop = 0
+let curMainVirtualTop = 0
+let expectedMainScrollTop: number | null = null
+let mainDomStart = 0
+let mainDomEnd = -1
+let mainCache: { startIdx: number; lines: LogLineItem[] } = { startIdx: 0, lines: [] }
+let mainGen = 0
+let mainFetching = false
+let mainFetchPending = false
+let jumpSeq = 0
+let flashTimer: ReturnType<typeof setTimeout> | null = null
+
+function getMainVisibleRange(): { visStart: number; visEnd: number } {
+  const total = totalLines.value
+  if (total <= 0) return { visStart: 0, visEnd: -1 }
+  const visStart = Math.max(0, Math.floor(curMainVirtualTop / ROW_H))
+  const visEnd = Math.min(total - 1, Math.ceil((curMainVirtualTop + mainViewportH.value) / ROW_H))
+  return { visStart, visEnd }
 }
 
-let mainScrollRaf = 0
+/** 仅当视口进入 DOM 滞回边界外（或强制刷新）时才从内存缓存切片并原子更新偏移 */
+function syncMainDomSlice(force = false): void {
+  const total = totalLines.value
+  if (total <= 0) {
+    if (mainLines.value.length > 0) {
+      mainDomStart = 0
+      mainDomEnd = -1
+      mainRenderedFirstIdx.value = 0
+      mainLines.value = []
+    }
+    return
+  }
+  const { visStart, visEnd } = getMainVisibleRange()
+  if (!force && mainLines.value.length > 0 && isBufferCovering(mainDomStart, mainDomEnd, visStart, visEnd, total, DOM_MARGIN)) {
+    return
+  }
+  const wantStart = Math.max(0, visStart - DOM_OVERSCAN)
+  const wantEnd = Math.min(total - 1, visEnd + DOM_OVERSCAN)
+  const cacheEnd = mainCache.startIdx + mainCache.lines.length - 1
+  const sliceStart = Math.max(wantStart, mainCache.startIdx)
+  const sliceEnd = Math.min(wantEnd, cacheEnd)
+  if (sliceStart <= sliceEnd && mainCache.lines.length > 0) {
+    const relStart = sliceStart - mainCache.startIdx
+    const relEnd = sliceEnd - mainCache.startIdx + 1
+    mainDomStart = sliceStart
+    mainDomEnd = sliceEnd
+    mainRenderedFirstIdx.value = sliceStart
+    mainLines.value = mainCache.lines.slice(relStart, relEnd)
+  } else {
+    mainDomStart = 0
+    mainDomEnd = -1
+    mainRenderedFirstIdx.value = 0
+    mainLines.value = []
+  }
+}
+
+async function fetchMainBufferFor(visStart: number, visEnd: number, gen: number): Promise<boolean> {
+  const total = totalLines.value
+  if (total <= 0) return false
+  const fetchStart = Math.max(0, visStart - FETCH_OVERSCAN)
+  const fetchEnd = Math.min(total - 1, visEnd + FETCH_OVERSCAN)
+  const count = fetchEnd - fetchStart + 1
+  if (count <= 0) return false
+  const res = await call<{ ok: boolean; lines: LogLineItem[] }>('slice', {
+    startLine: fetchStart + 1,
+    count
+  })
+  if (gen !== mainGen || !res.ok) return false
+  mainCache = { startIdx: fetchStart, lines: res.lines }
+  growMinWidth(res.lines, mainMinWidthPx)
+  return true
+}
+
+/** 单飞 + 合并预取：连续高速滚动绝不丢弃在途 IPC，完成后立即按最新位置补齐 */
+function ensureMainCache(force = false): void {
+  const total = totalLines.value
+  if (total <= 0) return
+  const { visStart, visEnd } = getMainVisibleRange()
+  const cacheEnd = mainCache.startIdx + mainCache.lines.length - 1
+  if (!force && isBufferCovering(mainCache.startIdx, cacheEnd, visStart, visEnd, total, FETCH_MARGIN)) {
+    return
+  }
+  if (mainFetching) {
+    mainFetchPending = true
+    return
+  }
+  const gen = mainGen
+  mainFetching = true
+  mainFetchPending = false
+  void fetchMainBufferFor(visStart, visEnd, gen).then((ok) => {
+    if (gen !== mainGen) return
+    mainFetching = false
+    if (ok) syncMainDomSlice(true)
+    if (mainFetchPending) {
+      mainFetchPending = false
+      ensureMainCache()
+    }
+  })
+}
+
+function applyMainVirtualTop(vTop: number, forceDomSlice = false): void {
+  const box = mainBox.value
+  if (!box) return
+  const m = mainMetrics.value
+  const clampedV = Math.max(0, Math.min(vTop, m.maxVirtualTop))
+  curMainVirtualTop = clampedV
+  const targetScrollTop = virtualTopToScrollTop(clampedV, m)
+  if (Math.abs(box.scrollTop - targetScrollTop) >= 0.5) {
+    box.scrollTop = targetScrollTop
+    expectedMainScrollTop = box.scrollTop
+  }
+  curMainScrollTop = box.scrollTop
+  if (m.isScaled) {
+    mainScaledScrollTop.value = curMainScrollTop
+    mainScaledVirtualTop.value = curMainVirtualTop
+  }
+  syncMainDomSlice(forceDomSlice)
+  ensureMainCache()
+}
+
 function onMainScroll(): void {
   const box = mainBox.value
   if (!box) return
-  mainScrollTop.value = box.scrollTop
-  if (box.clientHeight > 0) mainViewportH.value = box.clientHeight
-  if (!mainScrollRaf) {
-    mainScrollRaf = requestAnimationFrame(() => {
-      mainScrollRaf = 0
-      void fetchMainWindow()
-    })
+  const st = box.scrollTop
+  if (expectedMainScrollTop !== null && Math.abs(st - expectedMainScrollTop) <= 1.5) {
+    expectedMainScrollTop = null
+    return
+  }
+  expectedMainScrollTop = null
+  if (box.clientHeight > 0 && box.clientHeight !== mainViewportH.value) {
+    mainViewportH.value = box.clientHeight
+  }
+  const m = mainMetrics.value
+  curMainScrollTop = st
+  curMainVirtualTop = scrollTopToVirtualTop(st, m)
+  if (m.isScaled) {
+    mainScaledScrollTop.value = curMainScrollTop
+    mainScaledVirtualTop.value = curMainVirtualTop
+  }
+  syncMainDomSlice()
+  ensureMainCache()
+}
+
+/** 仅在百万行缩放模式下挂载非 passive 滚轮监听，保证 1:1 自然滚速且不影响普通文件 GPU 合成线程滚动 */
+function onMainScaledWheel(e: WheelEvent): void {
+  const m = mainMetrics.value
+  if (!m.isScaled) return
+  if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return
+  e.preventDefault()
+  let dy = e.deltaY
+  if (e.deltaMode === 1) dy *= ROW_H
+  else if (e.deltaMode === 2) dy *= mainViewportH.value
+  applyMainVirtualTop(curMainVirtualTop + dy)
+}
+
+let scaledWheelAttached = false
+function syncScaledWheelListener(): void {
+  const box = mainBox.value
+  const need = Boolean(box && mainMetrics.value.isScaled)
+  if (need && !scaledWheelAttached && box) {
+    box.addEventListener('wheel', onMainScaledWheel, { passive: false })
+    scaledWheelAttached = true
+  } else if (!need && scaledWheelAttached && box) {
+    box.removeEventListener('wheel', onMainScaledWheel)
+    scaledWheelAttached = false
   }
 }
 
-function jumpToLine(lineNo: number): void {
+watch(
+  () => mainMetrics.value.isScaled,
+  () => syncScaledWheelListener()
+)
+
+async function jumpToLine(lineNo: number, focusMain = true): Promise<void> {
   const box = mainBox.value
   if (!box || totalLines.value === 0) return
+  if (box.clientHeight > 0) mainViewportH.value = box.clientHeight
+
   const clamped = Math.max(1, Math.min(lineNo, totalLines.value))
-  const top = Math.max(0, (clamped - 1) * ROW_H - Math.floor(box.clientHeight / 2) + ROW_H)
-  box.scrollTop = top
-  mainScrollTop.value = top
+  const m = mainMetrics.value
+  const targetVTop = Math.max(
+    0,
+    Math.min((clamped - 1) * ROW_H - Math.floor(mainViewportH.value / 2) + Math.floor(ROW_H / 2), m.maxVirtualTop)
+  )
+  const visStart = Math.max(0, Math.floor(targetVTop / ROW_H))
+  const visEnd = Math.min(totalLines.value - 1, Math.ceil((targetVTop + mainViewportH.value) / ROW_H))
+  const cacheEnd = mainCache.startIdx + mainCache.lines.length - 1
+  const gen = mainGen
+  const myJump = ++jumpSeq
+
+  // 先预取目标行 ±120 行上下文再原子定位，彻底消除跳转瞬间的白屏/跳动与重复取数
+  if (!isBufferCovering(mainCache.startIdx, cacheEnd, visStart, visEnd, totalLines.value, FETCH_MARGIN)) {
+    const ok = await fetchMainBufferFor(visStart, visEnd, gen)
+    if (!ok || myJump !== jumpSeq || gen !== mainGen) return
+  }
+
   activeLine.value = clamped
   flashLine.value = clamped
-  void fetchMainWindow()
-  setTimeout(() => {
+  if (flashTimer) clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => {
     if (flashLine.value === clamped) flashLine.value = -1
+    flashTimer = null
   }, 900)
+
+  applyMainVirtualTop(targetVTop, true)
+  if (focusMain) {
+    mainBox.value?.focus({ preventScroll: true })
+  }
+}
+
+function onMainKeydown(e: KeyboardEvent): void {
+  if (totalLines.value === 0) return
+  const visibleRows = Math.max(1, Math.floor(mainViewportH.value / ROW_H))
+  const visFirst = Math.floor(curMainVirtualTop / ROW_H) + 1
+  const visLast = Math.min(totalLines.value, Math.floor((curMainVirtualTop + mainViewportH.value - 1) / ROW_H) + 1)
+  const activeVisible = activeLine.value >= visFirst && activeLine.value <= visLast
+
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    if (activeVisible) {
+      const next = Math.min(totalLines.value, activeLine.value + 1)
+      activeLine.value = next
+      const lookaheadBottom = (next + 1) * ROW_H
+      if (lookaheadBottom > curMainVirtualTop + mainViewportH.value) {
+        applyMainVirtualTop(lookaheadBottom - mainViewportH.value)
+      }
+    } else {
+      applyMainVirtualTop(curMainVirtualTop + ROW_H * 3)
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    if (activeVisible) {
+      const next = Math.max(1, activeLine.value - 1)
+      activeLine.value = next
+      const lookaheadTop = Math.max(0, (next - 2) * ROW_H)
+      if (lookaheadTop < curMainVirtualTop) {
+        applyMainVirtualTop(lookaheadTop)
+      }
+    } else {
+      applyMainVirtualTop(curMainVirtualTop - ROW_H * 3)
+    }
+  } else if (e.key === 'PageDown') {
+    e.preventDefault()
+    const step = Math.max(1, visibleRows - 2)
+    if (activeVisible) activeLine.value = Math.min(totalLines.value, activeLine.value + step)
+    applyMainVirtualTop(curMainVirtualTop + step * ROW_H)
+  } else if (e.key === 'PageUp') {
+    e.preventDefault()
+    const step = Math.max(1, visibleRows - 2)
+    if (activeVisible) activeLine.value = Math.max(1, activeLine.value - step)
+    applyMainVirtualTop(curMainVirtualTop - step * ROW_H)
+  } else if (e.key === 'Home') {
+    e.preventDefault()
+    void jumpToLine(1, false)
+  } else if (e.key === 'End') {
+    e.preventDefault()
+    void jumpToLine(totalLines.value, false)
+  }
 }
 
 function onGotoEnter(): void {
   const n = parseInt(gotoInput.value.trim(), 10)
-  if (!Number.isNaN(n) && n >= 1) jumpToLine(n)
+  if (!Number.isNaN(n) && n >= 1) void jumpToLine(n)
 }
 
 // ---------- 嵌入式时间戳耗时差（Δt） ----------
@@ -177,7 +428,7 @@ function onSelectMainLine(item: LogLineItem, e: MouseEvent): void {
   }
 }
 
-// ---------- 下窗格：Klogg 风格过滤命中视图 ----------
+// ---------- 下窗格：Klogg 风格过滤命中视图（同步两级缓冲虚拟滚动） ----------
 const query = ref('')
 const isRegex = ref(false)
 const caseSensitive = ref(false)
@@ -187,42 +438,148 @@ const filterTruncated = ref(false)
 const filterElapsedMs = ref(0)
 const filterOpen = ref(false)
 const filterBox = ref<HTMLElement | null>(null)
-const filterScrollTop = ref(0)
 const filterViewportH = ref(200)
 const filterLines = shallowRef<LogLineItem[]>([])
+const filterRenderedFirstIdx = ref(0)
+const filterScaledScrollTop = ref(0)
+const filterScaledVirtualTop = ref(0)
+const filterMinWidthPx = ref(0)
 
-const filterTotalH = computed(() => filterMatches.value.length * ROW_H)
-const filterStartIdx = computed(() => Math.max(0, Math.floor(filterScrollTop.value / ROW_H) - OVERSCAN))
-const filterEndIdx = computed(() =>
-  Math.min(filterMatches.value.length, Math.ceil((filterScrollTop.value + filterViewportH.value) / ROW_H) + OVERSCAN)
+const filterMetrics = computed(() => computeVirtualMetrics(filterMatches.value.length, ROW_H, filterViewportH.value))
+const filterOffsetY = computed(() =>
+  computeWindowOffsetY(
+    filterRenderedFirstIdx.value,
+    ROW_H,
+    filterScaledScrollTop.value,
+    filterScaledVirtualTop.value,
+    filterMetrics.value.isScaled
+  )
 )
-const filterOffsetY = computed(() => filterStartIdx.value * ROW_H)
 
-let filterFetchSeq = 0
-async function fetchFilterWindow(): Promise<void> {
-  const slice = filterMatches.value.slice(filterStartIdx.value, filterEndIdx.value)
-  if (!slice.length) {
-    filterLines.value = []
-    return
-  }
-  const seq = ++filterFetchSeq
-  const res = await call<{ ok: boolean; lines: LogLineItem[] }>('batch', { lineNos: slice })
-  if (seq !== filterFetchSeq || !res.ok) return
-  filterLines.value = res.lines
+let curFilterVirtualTop = 0
+let filterDomStart = 0
+let filterDomEnd = -1
+let filterCache: { startIdx: number; lines: LogLineItem[] } = { startIdx: 0, lines: [] }
+let filterGen = 0
+let filterFetching = false
+let filterFetchPending = false
+
+function getFilterVisibleRange(): { visStart: number; visEnd: number } {
+  const total = filterMatches.value.length
+  if (total <= 0) return { visStart: 0, visEnd: -1 }
+  const visStart = Math.max(0, Math.floor(curFilterVirtualTop / ROW_H))
+  const visEnd = Math.min(total - 1, Math.ceil((curFilterVirtualTop + filterViewportH.value) / ROW_H))
+  return { visStart, visEnd }
 }
 
-let filterScrollRaf = 0
+function syncFilterDomSlice(force = false): void {
+  const total = filterMatches.value.length
+  if (total <= 0) {
+    if (filterLines.value.length > 0) {
+      filterDomStart = 0
+      filterDomEnd = -1
+      filterRenderedFirstIdx.value = 0
+      filterLines.value = []
+    }
+    return
+  }
+  const { visStart, visEnd } = getFilterVisibleRange()
+  if (
+    !force &&
+    filterLines.value.length > 0 &&
+    isBufferCovering(filterDomStart, filterDomEnd, visStart, visEnd, total, DOM_MARGIN)
+  ) {
+    return
+  }
+  const wantStart = Math.max(0, visStart - DOM_OVERSCAN)
+  const wantEnd = Math.min(total - 1, visEnd + DOM_OVERSCAN)
+  const cacheEnd = filterCache.startIdx + filterCache.lines.length - 1
+  const sliceStart = Math.max(wantStart, filterCache.startIdx)
+  const sliceEnd = Math.min(wantEnd, cacheEnd)
+  if (sliceStart <= sliceEnd && filterCache.lines.length > 0) {
+    const relStart = sliceStart - filterCache.startIdx
+    const relEnd = sliceEnd - filterCache.startIdx + 1
+    filterDomStart = sliceStart
+    filterDomEnd = sliceEnd
+    filterRenderedFirstIdx.value = sliceStart
+    filterLines.value = filterCache.lines.slice(relStart, relEnd)
+  } else {
+    filterDomStart = 0
+    filterDomEnd = -1
+    filterRenderedFirstIdx.value = 0
+    filterLines.value = []
+  }
+}
+
+async function fetchFilterBufferFor(visStart: number, visEnd: number, gen: number): Promise<boolean> {
+  const total = filterMatches.value.length
+  if (total <= 0) return false
+  const fetchStart = Math.max(0, visStart - FETCH_OVERSCAN)
+  const fetchEnd = Math.min(total - 1, visEnd + FETCH_OVERSCAN)
+  const slice = filterMatches.value.slice(fetchStart, fetchEnd + 1)
+  if (!slice.length) return false
+  const res = await call<{ ok: boolean; lines: LogLineItem[] }>('batch', { lineNos: slice })
+  if (gen !== filterGen || !res.ok) return false
+  filterCache = { startIdx: fetchStart, lines: res.lines }
+  growMinWidth(res.lines, filterMinWidthPx)
+  return true
+}
+
+function ensureFilterCache(force = false): void {
+  const total = filterMatches.value.length
+  if (total <= 0) return
+  const { visStart, visEnd } = getFilterVisibleRange()
+  const cacheEnd = filterCache.startIdx + filterCache.lines.length - 1
+  if (!force && isBufferCovering(filterCache.startIdx, cacheEnd, visStart, visEnd, total, FETCH_MARGIN)) {
+    return
+  }
+  if (filterFetching) {
+    filterFetchPending = true
+    return
+  }
+  const gen = filterGen
+  filterFetching = true
+  filterFetchPending = false
+  void fetchFilterBufferFor(visStart, visEnd, gen).then((ok) => {
+    if (gen !== filterGen) return
+    filterFetching = false
+    if (ok) syncFilterDomSlice(true)
+    if (filterFetchPending) {
+      filterFetchPending = false
+      ensureFilterCache()
+    }
+  })
+}
+
 function onFilterScroll(): void {
   const box = filterBox.value
   if (!box) return
-  filterScrollTop.value = box.scrollTop
-  if (box.clientHeight > 0) filterViewportH.value = box.clientHeight
-  if (!filterScrollRaf) {
-    filterScrollRaf = requestAnimationFrame(() => {
-      filterScrollRaf = 0
-      void fetchFilterWindow()
-    })
+  if (box.clientHeight > 0 && box.clientHeight !== filterViewportH.value) {
+    filterViewportH.value = box.clientHeight
   }
+  const m = filterMetrics.value
+  curFilterVirtualTop = scrollTopToVirtualTop(box.scrollTop, m)
+  if (m.isScaled) {
+    filterScaledScrollTop.value = box.scrollTop
+    filterScaledVirtualTop.value = curFilterVirtualTop
+  }
+  syncFilterDomSlice()
+  ensureFilterCache()
+}
+
+function resetFilterView(): void {
+  filterGen += 1
+  filterFetching = false
+  filterFetchPending = false
+  filterCache = { startIdx: 0, lines: [] }
+  filterDomStart = 0
+  filterDomEnd = -1
+  curFilterVirtualTop = 0
+  filterRenderedFirstIdx.value = 0
+  filterScaledScrollTop.value = 0
+  filterScaledVirtualTop.value = 0
+  filterMinWidthPx.value = 0
+  filterLines.value = []
 }
 
 async function runFilter(): Promise<void> {
@@ -230,7 +587,7 @@ async function runFilter(): Promise<void> {
   const q = query.value.trim()
   if (!q) {
     filterMatches.value = []
-    filterLines.value = []
+    resetFilterView()
     filterOpen.value = false
     return
   }
@@ -244,13 +601,18 @@ async function runFilter(): Promise<void> {
       ElMessage.warning(res.error ?? t('logViewer.filterFailed'))
       return
     }
+    resetFilterView()
     filterMatches.value = res.matches
     filterTruncated.value = res.truncated
     filterElapsedMs.value = res.elapsedMs
     filterOpen.value = true
-    filterScrollTop.value = 0
     if (filterBox.value) filterBox.value.scrollTop = 0
-    await fetchFilterWindow()
+    if (res.matches.length > 0) {
+      const gen = filterGen
+      const { visStart, visEnd } = getFilterVisibleRange()
+      const ok = await fetchFilterBufferFor(visStart, visEnd, gen)
+      if (ok && gen === filterGen) syncFilterDomSlice(true)
+    }
   } finally {
     filtering.value = false
   }
@@ -266,6 +628,25 @@ async function exportFiltered(): Promise<void> {
 }
 
 // ---------- 文件加载 & Tail -f ----------
+function resetMainView(): void {
+  mainGen += 1
+  mainFetching = false
+  mainFetchPending = false
+  mainCache = { startIdx: 0, lines: [] }
+  mainDomStart = 0
+  mainDomEnd = -1
+  curMainScrollTop = 0
+  curMainVirtualTop = 0
+  expectedMainScrollTop = null
+  mainRenderedFirstIdx.value = 0
+  mainScaledScrollTop.value = 0
+  mainScaledVirtualTop.value = 0
+  mainMinWidthPx.value = 0
+  mainLines.value = []
+  activeLine.value = -1
+  flashLine.value = -1
+}
+
 async function openPath(p: string): Promise<void> {
   if (!p.trim()) return
   busy.value = true
@@ -281,11 +662,20 @@ async function openPath(p: string): Promise<void> {
     pinA.value = null
     pinB.value = null
     filterMatches.value = []
-    filterLines.value = []
+    resetFilterView()
     filterOpen.value = false
-    mainScrollTop.value = 0
-    if (mainBox.value) mainBox.value.scrollTop = 0
-    await fetchMainWindow()
+    resetMainView()
+    if (mainBox.value) {
+      if (mainBox.value.clientHeight > 0) mainViewportH.value = mainBox.value.clientHeight
+      mainBox.value.scrollTop = 0
+    }
+    if (res.totalLines > 0) {
+      const gen = mainGen
+      const { visStart, visEnd } = getMainVisibleRange()
+      const ok = await fetchMainBufferFor(visStart, visEnd, gen)
+      if (ok && gen === mainGen) syncMainDomSlice(true)
+    }
+    syncScaledWheelListener()
     if (tailLive.value) await call('watch', { enabled: true })
   } finally {
     busy.value = false
@@ -304,6 +694,9 @@ async function loadRecent(): Promise<void> {
 watch(tailLive, async (enabled) => {
   if (!filePath.value) return
   await call('watch', { enabled })
+  if (enabled && totalLines.value > 0) {
+    applyMainVirtualTop(mainMetrics.value.maxVirtualTop, true)
+  }
 })
 
 watch(enc, () => {
@@ -347,24 +740,35 @@ onMounted(() => {
     resizeObs = new ResizeObserver(() => {
       if (mainBox.value && mainBox.value.clientHeight > 0 && mainBox.value.clientHeight !== mainViewportH.value) {
         mainViewportH.value = mainBox.value.clientHeight
-        void fetchMainWindow()
+        syncMainDomSlice()
+        ensureMainCache()
       }
       if (filterBox.value && filterBox.value.clientHeight > 0 && filterBox.value.clientHeight !== filterViewportH.value) {
         filterViewportH.value = filterBox.value.clientHeight
-        void fetchFilterWindow()
+        syncFilterDomSlice()
+        ensureFilterCache()
       }
     })
     if (mainBox.value) resizeObs.observe(mainBox.value)
   }
+  syncScaledWheelListener()
   offEvent = window.api.on('logviewer', props.panelId, 'appended', (data) => {
     const info = data as { totalLines: number; size: number }
+    const prevLines = totalLines.value
+    const wasNearBottom = mainMetrics.value.maxVirtualTop - curMainVirtualTop <= ROW_H * 4
     totalLines.value = info.totalLines
     fileSize.value = info.size
-    if (tailLive.value && mainBox.value) {
-      const targetTop = Math.max(0, totalLines.value * ROW_H - mainBox.value.clientHeight)
-      mainBox.value.scrollTop = targetTop
-      mainScrollTop.value = targetTop
-      void fetchMainWindow()
+    const truncated = info.totalLines < prevLines
+    if (truncated) {
+      mainCache = { startIdx: 0, lines: [] }
+      applyMainVirtualTop(0, true)
+      return
+    }
+    if (tailLive.value && wasNearBottom && mainBox.value) {
+      applyMainVirtualTop(mainMetrics.value.maxVirtualTop, false)
+      ensureMainCache(true)
+    } else if (mainCache.startIdx + mainCache.lines.length >= Math.max(0, prevLines - 2)) {
+      ensureMainCache(true)
     }
   })
 })
@@ -376,7 +780,8 @@ watch(filterOpen, (open) => {
         resizeObs?.observe(filterBox.value)
         if (filterBox.value.clientHeight > 0) {
           filterViewportH.value = filterBox.value.clientHeight
-          void fetchFilterWindow()
+          syncFilterDomSlice()
+          ensureFilterCache()
         }
       }
     })
@@ -386,8 +791,11 @@ watch(filterOpen, (open) => {
 onBeforeUnmount(() => {
   offEvent?.()
   resizeObs?.disconnect()
-  if (mainScrollRaf) cancelAnimationFrame(mainScrollRaf)
-  if (filterScrollRaf) cancelAnimationFrame(filterScrollRaf)
+  if (flashTimer) clearTimeout(flashTimer)
+  if (scaledWheelAttached && mainBox.value) {
+    mainBox.value.removeEventListener('wheel', onMainScaledWheel)
+    scaledWheelAttached = false
+  }
 })
 </script>
 
@@ -455,7 +863,7 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <!-- 路径条 + 过滤器栏 -->
+    <!-- 路径条 -->
     <div class="logv-pathbar">
       <el-input
         v-model="filePath"
@@ -467,11 +875,23 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <!-- 上窗格：全量日志虚拟滚动区 -->
-    <div ref="mainBox" class="logv-scroller main-pane mono" @scroll.passive="onMainScroll">
+    <!-- 上窗格：全量日志虚拟滚动区（可聚焦，支持上下键/翻页平滑浏览上下文） -->
+    <div
+      ref="mainBox"
+      class="logv-scroller main-pane mono"
+      tabindex="0"
+      @scroll.passive="onMainScroll"
+      @keydown="onMainKeydown"
+    >
       <div v-if="totalLines === 0" class="empty-hint">{{ t('logViewer.emptyHint') }}</div>
-      <div v-else class="v-spacer" :style="{ height: `${mainTotalH}px` }">
-        <div class="v-window" :style="{ transform: `translateY(${mainOffsetY}px)` }">
+      <div v-else class="v-spacer" :style="{ height: `${mainMetrics.spacerH}px` }">
+        <div
+          class="v-window"
+          :style="{
+            transform: `translate3d(0, ${mainOffsetY}px, 0)`,
+            minWidth: mainMinWidthPx > 0 ? `${mainMinWidthPx}px` : '100%'
+          }"
+        >
           <div
             v-for="item in mainLines"
             :key="item.lineNo"
@@ -522,15 +942,22 @@ onBeforeUnmount(() => {
       <el-button v-if="filterOpen" size="small" text @click="filterOpen = false">✕</el-button>
     </div>
 
-    <!-- 下窗格：Klogg 过滤结果分屏（点击跳原文上下文） -->
+    <!-- 下窗格：Klogg 过滤结果分屏（点击预取上下文并跳原文） -->
     <div v-if="filterOpen" ref="filterBox" class="logv-scroller filter-pane mono" @scroll.passive="onFilterScroll">
       <div v-if="filterMatches.length === 0" class="empty-hint">{{ t('logViewer.noMatches') }}</div>
-      <div v-else class="v-spacer" :style="{ height: `${filterTotalH}px` }">
-        <div class="v-window" :style="{ transform: `translateY(${filterOffsetY}px)` }">
+      <div v-else class="v-spacer" :style="{ height: `${filterMetrics.spacerH}px` }">
+        <div
+          class="v-window"
+          :style="{
+            transform: `translate3d(0, ${filterOffsetY}px, 0)`,
+            minWidth: filterMinWidthPx > 0 ? `${filterMinWidthPx}px` : '100%'
+          }"
+        >
           <div
             v-for="item in filterLines"
             :key="item.lineNo"
             class="lrow f-hit"
+            :class="{ active: activeLine === item.lineNo }"
             :style="rowStyle(item.text)"
             @click="jumpToLine(item.lineNo)"
           >
@@ -605,15 +1032,16 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
 }
 .logv-scroller {
-  overflow-y: auto;
-  overflow-x: auto;
-  scrollbar-gutter: stable;
+  overflow: scroll;
+  overflow-anchor: none;
+  contain: layout style paint;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: rgba(144, 147, 153, 0.45) transparent;
   font-size: 12px;
   line-height: 22px;
   color: var(--el-text-color-regular);
+  outline: none;
 }
 .main-pane {
   flex: 1 1 0;
@@ -631,12 +1059,14 @@ onBeforeUnmount(() => {
 .v-window {
   position: absolute;
   inset-block-start: 0;
-  inset-inline: 0;
+  inset-inline-start: 0;
+  inline-size: max-content;
+  min-inline-size: 100%;
   will-change: transform;
 }
 .lrow {
   display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-columns: 72px minmax(0, 1fr);
   align-items: center;
   block-size: 22px;
   cursor: pointer;

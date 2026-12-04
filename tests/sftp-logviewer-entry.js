@@ -7,7 +7,13 @@ const {
   extractTimestampMs,
   formatDurationMs,
   matchRowHighlight,
-  DEFAULT_HIGHLIGHT_RULES
+  DEFAULT_HIGHLIGHT_RULES,
+  LOG_MAX_SCROLL_H,
+  computeVirtualMetrics,
+  scrollTopToVirtualTop,
+  virtualTopToScrollTop,
+  computeWindowOffsetY,
+  isBufferCovering
 } = require('../src/shared/logviewer')
 const { IndexedLogFile } = require('../src/main/services/logviewer')
 const {
@@ -59,6 +65,28 @@ console.log('== logviewer pure logic ==')
 
   const hl = matchRowHighlight('[12:00:00.000] ERROR sensor timeout', DEFAULT_HIGHLIGHT_RULES)
   check('默认高亮规则命中 ERROR', hl && hl.id === 'err')
+
+  // 虚拟滚动几何与缓冲滞回校验
+  const mSmall = computeVirtualMetrics(10_000, 22, 400)
+  check('常规文件不缩放 1:1 高度', !mSmall.isScaled && mSmall.spacerH === 220_000 && mSmall.maxScrollTop === 219_600)
+  check(
+    '非缩放模式 translateY 严格锁定渲染首行（不随 scrollTop 抖动）',
+    computeWindowOffsetY(100, 22, 2200, 2200, false) === 2200 &&
+      computeWindowOffsetY(100, 22, 2266, 2266, false) === 2200
+  )
+
+  const mHuge = computeVirtualMetrics(3_500_000, 22, 400)
+  check('350万行启用比例映射且 spacerH 不越界', mHuge.isScaled && mHuge.spacerH === LOG_MAX_SCROLL_H)
+  const targetV = 1_800_000 * 22
+  const mappedS = virtualTopToScrollTop(targetV, mHuge)
+  const backV = scrollTopToVirtualTop(mappedS, mHuge)
+  check('缩放模式 virtualTop <-> scrollTop 双向映射精确', Math.abs(backV - targetV) < 1)
+  const offScaled = computeWindowOffsetY(1_799_980, 22, mappedS, targetV, true)
+  check('缩放模式视口相对像素对齐准确', Math.abs(offScaled - mappedS - (1_799_980 * 22 - targetV)) < 0.001)
+
+  check('缓冲覆盖判断：命中余量内无需重取', isBufferCovering(900, 1200, 1000, 1020, 5000, 45))
+  check('缓冲覆盖判断：接近下边界触发预取', !isBufferCovering(900, 1060, 1000, 1020, 5000, 45))
+  check('缓冲覆盖判断：贴近文件头尾边界不误触发', isBufferCovering(0, 150, 0, 20, 5000, 45) && isBufferCovering(4850, 4999, 4980, 4999, 5000, 45))
 }
 
 console.log('== sftp pure logic ==')
