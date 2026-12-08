@@ -12,6 +12,9 @@
 
 </div>
 
+> [!WARNING]
+> **Project Migration Notice**: This repository (the Electron-based DevKit) is **no longer maintained**. All future development and updates have migrated to **[DevKit-Rust](https://github.com/smallfishworld/DevKit-Rust)** (built with Tauri v2 + Rust, supporting Windows, macOS, and Linux). Please visit the new repository for the latest releases.
+
 It brings everyday debugging utilities into a single tabbed workbench with two signature capabilities: a **Mouse & Keyboard Macro Recorder** to automate repetitive UI tasks, and **Terminal Quick-Command Macros** — a multi-step command library shared across the Serial and SSH terminals with in-terminal recording, grouping, and one-click playback.
 
 DevKit supports **Simplified Chinese (`zh-CN`, default)** and **English (`en`)** in **Settings**. Switching languages takes effect immediately across all built-in tools and native dialogs without reloading the workbench or interrupting active serial, SSH, local terminal, network, or file transfer sessions.
